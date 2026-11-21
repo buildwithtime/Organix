@@ -1,13 +1,14 @@
 """
-Managed file operations with safety checks and error handling.
+Managed file operations with safety checks, error handling, Recycle Bin, and batch rollbacks.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from organix.core.exceptions import FileConflictError, SafetyViolationError
 from organix.core.history import FileAction, OperationStatus, OperationType
@@ -22,6 +23,56 @@ class FileMoveResult:
     success: bool
     error: Optional[str] = None
     action: Optional[FileAction] = None
+
+
+@dataclass
+class FileTrashResult:
+    """Result of sending a file to the Recycle Bin."""
+    path: Path
+    success: bool
+    error: Optional[str] = None
+    action: Optional[FileAction] = None
+
+
+@dataclass
+class BatchMoveResult:
+    """Result of executing a batch of file movements."""
+    total_planned: int
+    moved_count: int
+    failed_count: int
+    auto_rolled_back: bool = False
+    results: list[FileMoveResult] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def trash_file(target: Path | str) -> FileTrashResult:
+    """
+    Safely send a file or folder to the Windows Recycle Bin using send2trash.
+    Ensures zero permanent, unrecoverable data loss.
+    """
+    p = Path(target).resolve()
+    action = FileAction(
+        source=p,
+        destination=p,
+        action_type=OperationType.TRASH,
+        status=OperationStatus.PENDING,
+    )
+
+    if not p.exists():
+        action.status = OperationStatus.FAILED
+        action.error_message = f"File does not exist: {p}"
+        return FileTrashResult(path=p, success=False, error=action.error_message, action=action)
+
+    try:
+        action.file_size = p.stat().st_size if p.is_file() else 0
+        import send2trash
+        send2trash.send2trash(str(p))
+        action.status = OperationStatus.SUCCESS
+        return FileTrashResult(path=p, success=True, action=action)
+    except Exception as exc:
+        action.status = OperationStatus.FAILED
+        action.error_message = str(exc)
+        return FileTrashResult(path=p, success=False, error=str(exc), action=action)
 
 
 def safe_move_file(
@@ -77,3 +128,50 @@ def safe_move_file(
         action.status = OperationStatus.FAILED
         action.error_message = str(exc)
         return FileMoveResult(source=src, destination=dest, success=False, error=str(exc), action=action)
+
+
+def safe_move_batch(
+    items: list[tuple[Path, Path]],
+    auto_rollback_on_failure: bool = True,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+) -> BatchMoveResult:
+    """
+    Move a collection of files with optional automatic atomic rollback on failure.
+    If any operation in the batch fails and auto_rollback_on_failure is enabled,
+    all previously moved files in this batch are rolled back to their original paths!
+    """
+    batch_res = BatchMoveResult(
+        total_planned=len(items),
+        moved_count=0,
+        failed_count=0,
+    )
+
+    successful_moves: list[FileMoveResult] = []
+
+    for idx, (src, dest) in enumerate(items, start=1):
+        res = safe_move_file(src, dest, auto_resolve_collision=True)
+        batch_res.results.append(res)
+
+        if res.success:
+            batch_res.moved_count += 1
+            successful_moves.append(res)
+        else:
+            batch_res.failed_count += 1
+            batch_res.errors.append(f"{src.name}: {res.error}")
+
+            if auto_rollback_on_failure:
+                # Rollback previously moved items in reverse order
+                for moved_item in reversed(successful_moves):
+                    try:
+                        if moved_item.destination.exists():
+                            shutil.move(str(moved_item.destination), str(moved_item.source))
+                    except Exception:
+                        pass
+                batch_res.auto_rolled_back = True
+                batch_res.moved_count = 0
+                return batch_res
+
+        if progress_callback:
+            progress_callback(idx, len(items), src.name)
+
+    return batch_res

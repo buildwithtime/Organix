@@ -109,10 +109,14 @@ class OrganizerService:
     def execute_plan(
         plan: OrganizationPlan,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        db: Optional[object] = None,
     ) -> ExecutionSummary:
         """
         Execute an approved organization plan with transaction logging and error capture.
         """
+        from organix.core.history_db import HistoryDatabase
+        database = db or HistoryDatabase()
+
         batch_id = f"batch-org-{uuid.uuid4().hex[:8]}"
         trans_batch = TransactionBatch(
             batch_id=batch_id,
@@ -135,6 +139,10 @@ class OrganizerService:
 
             if progress_callback:
                 progress_callback(idx, total, item.source.name)
+
+        # Persist transaction batch in SQLite history
+        status_str = "SUCCESS" if not failed else ("PARTIAL" if moved > 0 else "FAILED")
+        database.record_batch(trans_batch, initial_status=status_str)
 
         return ExecutionSummary(
             batch_id=batch_id,
