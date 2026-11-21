@@ -70,7 +70,10 @@ class DashboardView(ttk.Frame):
         self.btn_scan.pack(side="left", padx=(0, 8))
 
         self.btn_cancel = ttk.Button(row2, text="⏹ Cancel", command=self._cancel_scan, state="disabled")
-        self.btn_cancel.pack(side="left")
+        self.btn_cancel.pack(side="left", padx=(0, 15))
+
+        self.btn_export = ttk.Button(row2, text="📥 Export Report...", command=self._export_report, state="disabled")
+        self.btn_export.pack(side="right")
 
         # 2. Progress Indicator
         prog_frame = ttk.Frame(self, padding=(10, 4))
@@ -280,6 +283,7 @@ class DashboardView(ttk.Frame):
         self.progress_bar.stop()
         self.btn_scan.config(state="normal")
         self.btn_cancel.config(state="disabled")
+        self.btn_export.config(state="normal")
 
         if report.scan_result.cancelled:
             self.status_var.set(
@@ -337,8 +341,25 @@ class DashboardView(ttk.Frame):
         self.progress_bar.stop()
         self.btn_scan.config(state="normal")
         self.btn_cancel.config(state="disabled")
+        self.btn_export.config(state="normal")
         self.status_var.set(f"Error: {err_msg}")
         messagebox.showerror("Scan Error", err_msg)
+
+    def _export_report(self):
+        if not self.latest_report:
+            return
+        dest = filedialog.asksaveasfilename(
+            title="Export Storage Report",
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx"), ("CSV File", "*.csv")]
+        )
+        if dest:
+            try:
+                from organix.core.export import ReportExporter
+                out = ReportExporter.export_storage_dashboard(self.latest_report, dest)
+                messagebox.showinfo("Export Successful", f"Report saved successfully to:\n{out}")
+            except Exception as exc:
+                messagebox.showerror("Export Failed", str(exc))
 
     def _render_proportional_bar(self, report: DashboardReport):
         self.canvas_bar.delete("all")
