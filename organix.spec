@@ -4,37 +4,12 @@ from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
 block_cipher = None
 
-# Collect any hidden submodules from organix
-hidden_imports = [
-    'organix',
-    'organix.core',
-    'organix.core.exceptions',
-    'organix.core.file_ops',
-    'organix.core.history',
-    'organix.core.history_db',
-    'organix.core.quarantine',
-    'organix.core.safety',
-    'organix.core.scanner',
-    'organix.core.taxonomy',
-    'organix.core.undo',
-    'organix.modules',
-    'organix.modules.dashboard',
-    'organix.modules.dashboard.service',
-    'organix.modules.organizer',
-    'organix.modules.organizer.parser',
-    'organix.modules.organizer.rules',
-    'organix.modules.organizer.service',
-    'organix.modules.renamer',
-    'organix.modules.renamer.rules',
-    'organix.modules.renamer.service',
-    'organix.ui',
-    'organix.ui.app',
-    'organix.ui.views',
-    'organix.ui.views.dashboard_view',
-    'organix.ui.views.organizer_view',
-    'organix.ui.views.renamer_view',
-    'organix.ui.views.history_view',
+# Collect all submodules from organix automatically + specific packages
+hidden_imports = collect_submodules('organix') + [
     'send2trash',
+    'openpyxl',
+    'openpyxl.styles',
+    'openpyxl.utils',
     'sqlite3',
     'tkinter',
     'tkinter.ttk',
@@ -42,11 +17,17 @@ hidden_imports = [
     'tkinter.messagebox',
 ]
 
+datas = []
+try:
+    datas += collect_data_files('openpyxl')
+except Exception:
+    pass
+
 a = Analysis(
     ['organix/main.py'],
     pathex=['.'],
     binaries=[],
-    datas=[],
+    datas=datas,
     hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},
