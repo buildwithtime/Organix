@@ -1,0 +1,5 @@
+# Optional development dependencies
+# Core runtime has ZERO required third-party dependencies (offline-first, pure Python 3.10+)
+pytest>=7.0.0
+pyinstaller>=6.0.0
+ruff>=0.3.0
