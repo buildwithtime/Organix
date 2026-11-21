@@ -81,3 +81,7 @@ $RECYCLE.BIN/
 .organix/
 history.db
 history.json
+
+# Release archives
+*.zip
+previous_release_archive/

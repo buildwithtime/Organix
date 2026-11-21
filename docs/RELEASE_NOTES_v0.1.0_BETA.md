@@ -108,6 +108,9 @@ Organix features 9 integrated workspaces accessible via mouse or global hotkeys 
 
 ## 5. Build & Packaging Verification
 
-- Built with PyInstaller 6.12.0 standalone spec: `pyinstaller organix.spec --noconfirm`
+- Built with PyInstaller 6.22.3 standalone spec: `pyinstaller --clean --noconfirm organix.spec`
 - Packaged as portable ZIP: `dist/Organix_v0.1.0_Windows_x64.zip`
+- Package Size: `22,374,263 bytes` (~22.4 MB)
+- Package SHA-256 Checksum: `3599228D1B9AEE2EE05DB88C58FB90AE47D9B3A2564AEA2D4CAD452A15D8FC60`
+- Runtime Verified: Standalone launch of `Organix.exe` and standalone extracted ZIP confirmed (window initialized, zero DLL errors, clean WM_CLOSE exit code 0).
 - All 58 regression tests passing.
