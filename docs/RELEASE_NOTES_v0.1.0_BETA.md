@@ -110,7 +110,9 @@ Organix features 9 integrated workspaces accessible via mouse or global hotkeys 
 
 - Built with PyInstaller 6.22.3 standalone spec: `pyinstaller --clean --noconfirm organix.spec`
 - Packaged as portable ZIP: `dist/Organix_v0.1.0_Windows_x64.zip`
-- Package Size: `22,374,263 bytes` (~22.4 MB)
-- Package SHA-256 Checksum: `3599228D1B9AEE2EE05DB88C58FB90AE47D9B3A2564AEA2D4CAD452A15D8FC60`
+- Package Size: `22,394,030 bytes` (~22.4 MB)
+- Package SHA-256 Checksum: `0D995B4E4E01990EF600F33F272A0E023F436B27F88D8700DDCED8F095632ECA`
+- Interface Architecture: Modern Windows productivity shell with fixed left navigation sidebar, KPI metric cards, and responsive surface styling.
+- Concurrency Architecture: 100% non-blocking background workers (`AsyncWorker`), thread-safe queues, throttled progress updates, and chunked table insertions.
 - Runtime Verified: Standalone launch of `Organix.exe` and standalone extracted ZIP confirmed (window initialized, zero DLL errors, clean WM_CLOSE exit code 0).
-- All 58 regression tests passing.
+- All 63 automated tests passing + large-directory stress tests.

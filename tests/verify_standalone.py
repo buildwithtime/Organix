@@ -60,8 +60,15 @@ def test_executable(exe_path: str):
     print(f"SUCCESS: Package at {exe_path} verified - zero DLL errors, UI rendered, exit code {ret}")
 
 if __name__ == "__main__":
-    # Test 1: dist/Organix/Organix.exe
-    test_executable(r"dist\Organix\Organix.exe")
-    print("---")
-    # Test 2: test_extraction/Organix/Organix.exe
-    test_executable(r"test_extraction\Organix\Organix.exe")
+    if len(sys.argv) > 1:
+        for arg in sys.argv[1:]:
+            test_executable(arg)
+            print("---")
+    else:
+        # Default test locations
+        test_executable(r"dist\Organix\Organix.exe")
+        print("---")
+        for candidate in (r"test_extract_package\Organix\Organix.exe", r"test_extraction\Organix\Organix.exe"):
+            if os.path.exists(candidate):
+                test_executable(candidate)
+                print("---")

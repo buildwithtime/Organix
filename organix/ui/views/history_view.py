@@ -1,5 +1,6 @@
 """
-Operation History, Undo & Quarantine Vault View Panel.
+Modern Operation History, Undo & Quarantine Vault View Panel.
+Thread-safe background transaction retrieval and reversible undo execution.
 """
 
 from __future__ import annotations
@@ -12,14 +13,13 @@ from organix.core.history_db import HistoryDatabase
 from organix.core.quarantine import QuarantineManager
 from organix.core.taxonomy import format_size
 from organix.core.undo import UndoManager
+from organix.ui.worker import AsyncWorker, chunked_tree_insert
 
 
 class HistoryView(ttk.Frame):
     """
-    View Panel providing:
-    - Persistent SQLite operation ledger inspection
-    - One-click reversible batch undo
-    - Quarantine vault inspection and file restoration / trash
+    Operation History & Quarantine Vault Workspace.
+    Provides non-blocking transaction auditing and reversible batch rollback.
     """
 
     def __init__(
@@ -33,38 +33,45 @@ class HistoryView(ttk.Frame):
         self.db = db or HistoryDatabase()
         self.undo_mgr = undo_mgr or UndoManager(self.db)
         self.quarantine_mgr = quarantine_mgr or QuarantineManager(db=self.db)
+        self.worker = AsyncWorker(self)
+
+        self.status_var = tk.StringVar(value="Ready.")
 
         self._build_ui()
-        self.refresh_all()
+        # Schedule initial refresh on idle so UI instantiates instantly without database blocking
+        self.after(50, self.refresh_all)
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=12)
-        outer.pack(fill="both", expand=True)
+        container = ttk.Frame(self, padding=16)
+        container.pack(fill="both", expand=True)
 
-        # 1. Section: Operation History Ledger
-        hist_header = ttk.Frame(outer)
-        hist_header.pack(fill="x", pady=(0, 4))
+        # 1. Header
+        header = ttk.Frame(container)
+        header.pack(fill="x", pady=(0, 12))
+        ttk.Label(header, text="Operation History & Quarantine Vault", style="PageTitle.TLabel").pack(anchor="w")
         ttk.Label(
-            hist_header,
-            text="Operation History & Undo Ledger",
-            font=("Segoe UI", 13, "bold"),
-            foreground="#1A237E"
-        ).pack(side="left")
+            header,
+            text="ACID-logged transaction history, one-click reversible batch undo, and quarantine vault",
+            style="PageSubtitle.TLabel"
+        ).pack(anchor="w", pady=(2, 0))
 
-        btn_bar = ttk.Frame(hist_header)
-        btn_bar.pack(side="right")
-        ttk.Button(btn_bar, text="Refresh", command=self.refresh_history).pack(side="left", padx=4)
-        self.btn_undo = ttk.Button(
-            btn_bar, text="↺ Undo Selected Batch",
-            command=self._undo_batch, style="Accent.TButton"
-        )
-        self.btn_undo.pack(side="left", padx=4)
+        # 2. Section: Operation History Ledger
+        card_hist = ttk.LabelFrame(container, text="Audit History & Undo Ledger", style="Card.TLabelframe", padding=12)
+        card_hist.pack(fill="both", expand=True, pady=(0, 10))
 
-        hist_frame = ttk.Frame(outer)
-        hist_frame.pack(fill="both", expand=True, pady=(2, 10))
+        btn_bar = ttk.Frame(card_hist, style="Surface.TFrame")
+        btn_bar.pack(fill="x", pady=(0, 6))
+
+        ttk.Button(btn_bar, text="🔄 Refresh History", command=self.refresh_history).pack(side="left", padx=(0, 6))
+        self.btn_undo = ttk.Button(btn_bar, text="↺ Undo Selected Batch", style="Primary.TButton", command=self._undo_batch)
+        self.btn_undo.pack(side="left")
+
+        # Table
+        tbl_frame1 = ttk.Frame(card_hist, style="Surface.TFrame")
+        tbl_frame1.pack(fill="both", expand=True)
 
         cols = ("batch_id", "module", "desc", "count", "date", "status")
-        self.tree_history = ttk.Treeview(hist_frame, columns=cols, show="headings", height=8)
+        self.tree_history = ttk.Treeview(tbl_frame1, columns=cols, show="headings", height=7)
         self.tree_history.heading("batch_id", text="Batch ID")
         self.tree_history.heading("module", text="Module")
         self.tree_history.heading("desc", text="Description")
@@ -74,175 +81,174 @@ class HistoryView(ttk.Frame):
 
         self.tree_history.column("batch_id", width=140, anchor="w")
         self.tree_history.column("module", width=100, anchor="w")
-        self.tree_history.column("desc", width=340, anchor="w")
+        self.tree_history.column("desc", width=360, anchor="w")
         self.tree_history.column("count", width=65, anchor="center")
-        self.tree_history.column("date", width=170, anchor="w")
-        self.tree_history.column("status", width=130, anchor="center")
+        self.tree_history.column("date", width=160, anchor="w")
+        self.tree_history.column("status", width=120, anchor="center")
 
-        self._attach_scrollbars(hist_frame, self.tree_history)
+        vsb1 = ttk.Scrollbar(tbl_frame1, orient="vertical", command=self.tree_history.yview)
+        self.tree_history.configure(yscrollcommand=vsb1.set)
+        self.tree_history.pack(side="left", fill="both", expand=True)
+        vsb1.pack(side="right", fill="y")
 
-        # 2. Section: Quarantine Vault
-        q_header = ttk.Frame(outer)
-        q_header.pack(fill="x", pady=(8, 4))
-        ttk.Label(
-            q_header,
-            text="Quarantine Vault & File Restoration",
-            font=("Segoe UI", 13, "bold"),
-            foreground="#1A237E"
-        ).pack(side="left")
+        # 3. Section: Quarantine Vault
+        card_quar = ttk.LabelFrame(container, text="Quarantine Vault (Isolated Files)", style="Card.TLabelframe", padding=12)
+        card_quar.pack(fill="both", expand=True)
 
-        q_btn_bar = ttk.Frame(q_header)
-        q_btn_bar.pack(side="right")
-        ttk.Button(q_btn_bar, text="Refresh Vault", command=self.refresh_quarantine).pack(side="left", padx=4)
-        ttk.Button(
-            q_btn_bar, text="Restore to Original Path",
-            command=self._restore_quarantined
-        ).pack(side="left", padx=4)
-        ttk.Button(
-            q_btn_bar, text="Send to Recycle Bin",
-            command=self._trash_quarantined
-        ).pack(side="left", padx=4)
+        q_btn_bar = ttk.Frame(card_quar, style="Surface.TFrame")
+        q_btn_bar.pack(fill="x", pady=(0, 6))
 
-        q_frame = ttk.Frame(outer)
-        q_frame.pack(fill="both", expand=True, pady=(2, 4))
+        ttk.Button(q_btn_bar, text="🔄 Refresh Vault", command=self.refresh_quarantine).pack(side="left", padx=(0, 6))
+        ttk.Button(q_btn_bar, text="♻️ Restore Selected File", command=self._restore_quarantined).pack(side="left", padx=(0, 6))
+        ttk.Button(q_btn_bar, text="🗑 Send Vault to Recycle Bin", style="Danger.TButton", command=self._trash_quarantined).pack(side="left")
 
-        q_cols = ("qid", "filename", "orig_dir", "size", "date", "reason")
-        self.tree_quarantine = ttk.Treeview(q_frame, columns=q_cols, show="headings", height=6)
-        self.tree_quarantine.heading("qid", text="ID")
-        self.tree_quarantine.heading("filename", text="File Name")
-        self.tree_quarantine.heading("orig_dir", text="Original Location")
-        self.tree_quarantine.heading("size", text="Size")
-        self.tree_quarantine.heading("date", text="Quarantined Date")
-        self.tree_quarantine.heading("reason", text="Reason / Note")
+        tbl_frame2 = ttk.Frame(card_quar, style="Surface.TFrame")
+        tbl_frame2.pack(fill="both", expand=True)
 
-        self.tree_quarantine.column("qid", width=120, anchor="w")
-        self.tree_quarantine.column("filename", width=180, anchor="w")
-        self.tree_quarantine.column("orig_dir", width=340, anchor="w")
-        self.tree_quarantine.column("size", width=90, anchor="e")
-        self.tree_quarantine.column("date", width=160, anchor="w")
-        self.tree_quarantine.column("reason", width=150, anchor="w")
+        q_cols = ("qid", "filename", "size", "orig_path", "date", "sha256")
+        self.tree_quar = ttk.Treeview(tbl_frame2, columns=q_cols, show="headings", height=6)
+        self.tree_quar.heading("qid", text="Vault ID")
+        self.tree_quar.heading("filename", text="File Name")
+        self.tree_quar.heading("size", text="Size")
+        self.tree_quar.heading("orig_path", text="Original Path")
+        self.tree_quar.heading("date", text="Quarantined At")
+        self.tree_quar.heading("sha256", text="SHA-256 Hash")
 
-        self._attach_scrollbars(q_frame, self.tree_quarantine)
+        self.tree_quar.column("qid", width=120, anchor="w")
+        self.tree_quar.column("filename", width=180, anchor="w")
+        self.tree_quar.column("size", width=90, anchor="e")
+        self.tree_quar.column("orig_path", width=340, anchor="w")
+        self.tree_quar.column("date", width=150, anchor="w")
+        self.tree_quar.column("sha256", width=220, anchor="w")
 
-    def _attach_scrollbars(self, parent: ttk.Frame, tree: ttk.Treeview):
-        vsb = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
-        hsb = ttk.Scrollbar(parent, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        tree.grid(row=0, column=0, sticky="nsew")
-        vsb.grid(row=0, column=1, sticky="ns")
-        hsb.grid(row=1, column=0, sticky="ew")
-        parent.rowconfigure(0, weight=1)
-        parent.columnconfigure(0, weight=1)
+        vsb2 = ttk.Scrollbar(tbl_frame2, orient="vertical", command=self.tree_quar.yview)
+        self.tree_quar.configure(yscrollcommand=vsb2.set)
+        self.tree_quar.pack(side="left", fill="both", expand=True)
+        vsb2.pack(side="right", fill="y")
 
     def refresh_all(self):
         self.refresh_history()
         self.refresh_quarantine()
 
     def refresh_history(self):
-        for item in self.tree_history.get_children():
-            self.tree_history.delete(item)
+        def _task(cancel_event, queue):
+            return self.db.list_batches(limit=100)
 
-        batches = self.db.get_recent_batches(limit=60)
-        for b in batches:
-            self.tree_history.insert(
-                "", "end",
-                values=(
-                    b["batch_id"],
-                    b["module_name"],
-                    b["description"] or "—",
-                    b["action_count"],
-                    b["created_at"][:19].replace("T", " "),
-                    b["status"]
-                )
-            )
+        def _on_done(batches):
+            for it in self.tree_history.get_children():
+                self.tree_history.delete(it)
+            rows = [
+                (b["batch_id"], b["module_name"], b["description"], b["total_actions"], b["created_at"], b["status"])
+                for b in batches
+            ]
+            chunked_tree_insert(self.tree_history, rows, chunk_size=25)
+
+        self.worker.start(target=_task, on_complete=_on_done, thread_name="OrganixHistoryWorker")
 
     def refresh_quarantine(self):
-        for item in self.tree_quarantine.get_children():
-            self.tree_quarantine.delete(item)
+        def _task(cancel_event, queue):
+            return self.quarantine_mgr.list_active()
 
-        records = self.quarantine_mgr.list_active()
-        for r in records:
-            self.tree_quarantine.insert(
-                "", "end",
-                values=(
-                    r.quarantine_id,
-                    r.original_path.name,
-                    str(r.original_path.parent),
-                    format_size(r.file_size),
-                    r.quarantined_at[:19].replace("T", " ") if r.quarantined_at else "—",
-                    r.reason or "Manual quarantine"
+        def _on_done(entries):
+            for it in self.tree_quar.get_children():
+                self.tree_quar.delete(it)
+            rows = [
+                (
+                    e.quarantine_id,
+                    e.original_path.name,
+                    format_size(e.file_size),
+                    str(e.original_path.parent),
+                    e.quarantined_at,
+                    (e.sha256[:16] + "...") if e.sha256 else "—"
                 )
-            )
+                for e in entries
+            ]
+            chunked_tree_insert(self.tree_quar, rows, chunk_size=25)
+
+        import threading
+        def _bg():
+            try:
+                entries = self.quarantine_mgr.list_active()
+                if self.winfo_exists():
+                    self.after(0, lambda: _on_done(entries))
+            except Exception:
+                pass
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _undo_batch(self):
-        selected = self.tree_history.selection()
-        if not selected:
+        focused = self.tree_history.focus()
+        if not focused:
             messagebox.showinfo("Select Batch", "Please select a batch from the history table to undo.")
             return
 
-        values = self.tree_history.item(selected[0], "values")
-        batch_id = values[0]
-        current_status = values[5]
+        vals = self.tree_history.item(focused, "values")
+        if not vals:
+            return
 
-        if current_status == "ROLLED_BACK":
+        batch_id = vals[0]
+        status = vals[5]
+        if status == "ROLLED_BACK":
             messagebox.showinfo("Already Undone", f"Batch '{batch_id}' has already been rolled back.")
             return
 
         confirm = messagebox.askyesno(
-            "Confirm Undo",
-            f"Are you sure you want to undo Batch:\n\n{batch_id} ({values[1]})\n\n"
-            f"This will reverse {values[3]} file operations. Files will be returned to their previous locations."
+            "Confirm Undo Operation",
+            f"Undo all movements in batch '{batch_id}'?\n\nFiles will be restored to their original locations."
         )
         if not confirm:
             return
 
-        res = self.undo_mgr.rollback_batch(batch_id)
-        self.refresh_history()
+        def _undo_task(cancel_event, queue):
+            return self.undo_mgr.undo_batch(batch_id)
 
-        if res.is_fully_restored:
-            messagebox.showinfo("Undo Complete", f"Successfully reversed all {res.restored_count} file actions.")
-        elif res.restored_count > 0:
-            err_details = "\n".join(f"- {it.source.name}: {it.error}" for it in res.items if not it.success)
-            messagebox.showwarning(
-                "Partial Undo",
-                f"Reversed {res.restored_count} actions, but {res.failed_count} actions could not be reversed:\n\n{err_details}"
-            )
-        else:
-            messagebox.showerror("Undo Failed", "Could not reverse batch. Destination files may have moved or been deleted.")
+        def _on_undo_done(res):
+            if res.success:
+                messagebox.showinfo("Undo Successful", f"Successfully restored {res.restored_count} file(s).")
+            else:
+                messagebox.showwarning(
+                    "Undo Completed with Errors",
+                    f"Restored {res.restored_count} file(s), failed {res.failed_count}.\n\n" + "\n".join(res.errors[:5])
+                )
+            self.refresh_history()
+
+        self.worker.start(target=_undo_task, on_complete=_on_undo_done, thread_name="OrganixUndoWorker")
 
     def _restore_quarantined(self):
-        selected = self.tree_quarantine.selection()
-        if not selected:
-            messagebox.showinfo("Select Item", "Please select an item from the quarantine vault to restore.")
+        focused = self.tree_quar.focus()
+        if not focused:
+            messagebox.showinfo("Select File", "Please select a quarantined file to restore.")
             return
 
-        qid = self.tree_quarantine.item(selected[0], "values")[0]
+        vals = self.tree_quar.item(focused, "values")
+        qid = vals[0]
+        fname = vals[1]
+
+        if not messagebox.askyesno("Restore File", f"Restore '{fname}' back to its original location?"):
+            return
+
         try:
-            restored_path = self.quarantine_mgr.restore_file(qid)
-            messagebox.showinfo("Restored", f"Successfully restored file to:\n{restored_path}")
+            dest = self.quarantine_mgr.restore_file(qid)
+            messagebox.showinfo("Restore Complete", f"Restored successfully to:\n{dest}")
             self.refresh_quarantine()
         except Exception as exc:
             messagebox.showerror("Restore Failed", str(exc))
 
     def _trash_quarantined(self):
-        selected = self.tree_quarantine.selection()
-        if not selected:
-            messagebox.showinfo("Select Item", "Please select an item from the quarantine vault to delete.")
+        focused = self.tree_quar.focus()
+        if not focused:
+            messagebox.showinfo("Select File", "Please select a file to trash.")
             return
 
-        qid = self.tree_quarantine.item(selected[0], "values")[0]
-        fname = self.tree_quarantine.item(selected[0], "values")[1]
+        vals = self.tree_quar.item(focused, "values")
+        qid = vals[0]
+        fname = vals[1]
 
-        confirm = messagebox.askyesno(
-            "Send to Recycle Bin",
-            f"Send quarantined file '{fname}' to the Windows Recycle Bin?"
-        )
-        if not confirm:
+        if not messagebox.askyesno("Delete to Recycle Bin", f"Send '{fname}' from quarantine to the Windows Recycle Bin?"):
             return
 
-        success = self.quarantine_mgr.delete_quarantined(qid)
-        if success:
-            messagebox.showinfo("Deleted", f"'{fname}' was safely moved to the Windows Recycle Bin.")
+        try:
+            self.quarantine_mgr.delete_quarantined(qid, use_recycle_bin=True)
+            messagebox.showinfo("File Trashed", f"Sent '{fname}' to the Recycle Bin.")
             self.refresh_quarantine()
-        else:
-            messagebox.showerror("Delete Failed", "Could not send file to Recycle Bin.")
+        except Exception as exc:
+            messagebox.showerror("Error", str(exc))

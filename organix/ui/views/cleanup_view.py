@@ -1,5 +1,6 @@
 """
-Intelligent Cleanup Assistant & Duplicate Finder View Panel.
+Modern Intelligent Cleanup Assistant & Duplicate Finder View Panel.
+Thread-safe background 3-stage hashing, stale file discovery, and Recycle Bin routing.
 """
 
 from __future__ import annotations
@@ -11,22 +12,25 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 from organix.core.taxonomy import format_size
-from organix.modules.cleanup.duplicates import DuplicateFinder, DuplicateGroup, SelectionStrategy
+from organix.modules.cleanup.duplicates import DuplicateGroup, SelectionStrategy
 from organix.modules.cleanup.service import CleanupService
 from organix.modules.cleanup.stale import CleanupCategory, CleanupItem
+from organix.ui.worker import AsyncWorker, chunked_tree_insert
 
 
 class CleanupView(ttk.Frame):
     """
     Intelligent Cleanup Assistant & Duplicate Finder Workspace.
+    Provides non-blocking exact duplicate scanning and non-destructive trash routing.
     """
 
     def __init__(self, parent: ttk.Widget, service: Optional[CleanupService] = None):
         super().__init__(parent)
         self.service = service or CleanupService()
+        self.worker = AsyncWorker(self)
 
         self.folder_var = tk.StringVar(value=os.getcwd())
-        self.status_var = tk.StringVar(value="Select folder and choose an analysis tool.")
+        self.status_var = tk.StringVar(value="Select folder and choose an analysis tool below.")
 
         # Duplicate variables
         self.min_dup_size_var = tk.StringVar(value="1")
@@ -45,77 +49,85 @@ class CleanupView(ttk.Frame):
         self._build_ui()
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=12)
-        outer.pack(fill="both", expand=True)
+        container = ttk.Frame(self, padding=16)
+        container.pack(fill="both", expand=True)
 
         # 1. Header
+        header = ttk.Frame(container)
+        header.pack(fill="x", pady=(0, 12))
+        ttk.Label(header, text="Intelligent Cleanup & Duplicate Finder", style="PageTitle.TLabel").pack(anchor="w")
         ttk.Label(
-            outer,
-            text="Intelligent Cleanup Assistant — Duplicates, Temp Files & Empty Folders",
-            font=("Segoe UI", 14, "bold"),
-            foreground="#1A237E"
-        ).pack(anchor="w", pady=(0, 6))
+            header,
+            text="Identify exact duplicate files, temporary artifacts, and empty directories safely",
+            style="PageSubtitle.TLabel"
+        ).pack(anchor="w", pady=(2, 0))
 
-        # 2. Folder Row
-        folder_row = ttk.Frame(outer)
-        folder_row.pack(fill="x", pady=4)
-        ttk.Label(folder_row, text="Target Folder:", width=12).pack(side="left")
-        ttk.Entry(folder_row, textvariable=self.folder_var).pack(
-            side="left", fill="x", expand=True, padx=(0, 8)
-        )
-        ttk.Button(folder_row, text="Browse...", command=self._browse).pack(side="left")
+        # 2. Folder Selection Card
+        card = ttk.LabelFrame(container, text="Target Cleanup Directory", style="Card.TLabelframe", padding=12)
+        card.pack(fill="x", pady=(0, 10))
 
-        # 3. Notebook for Sub-Tools
-        self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill="both", expand=True, pady=6)
+        r1 = ttk.Frame(card, style="Surface.TFrame")
+        r1.pack(fill="x")
+        ttk.Label(r1, text="Target Folder:", style="CardTitle.TLabel", width=14).pack(side="left")
+        ttk.Entry(r1, textvariable=self.folder_var, font=("Segoe UI", 9)).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(r1, text="Browse...", command=self._browse).pack(side="left")
+
+        # 3. Progress Bar & Status
+        self.progress_bar = ttk.Progressbar(container, mode="indeterminate")
+        self.progress_bar.pack(fill="x", pady=(0, 4))
+        self.lbl_status = ttk.Label(container, textvariable=self.status_var, style="PageSubtitle.TLabel")
+        self.lbl_status.pack(anchor="w", pady=(0, 8))
+
+        # 4. Notebook for Sub-Tools
+        self.notebook = ttk.Notebook(container)
+        self.notebook.pack(fill="both", expand=True)
 
         # Tab A: Duplicate Finder
-        self.tab_duplicates = ttk.Frame(self.notebook, padding=8)
+        self.tab_duplicates = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_duplicates, text=" 👯 Exact Duplicate Finder ")
         self._build_duplicates_tab()
 
         # Tab B: Stale & Empty Cleanup
-        self.tab_stale = ttk.Frame(self.notebook, padding=8)
+        self.tab_stale = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_stale, text=" 🧹 Temp, Junk & Empty Folders ")
         self._build_stale_tab()
 
-        # 4. Status Bar
-        ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 9)).pack(anchor="w", pady=(4, 0))
-
     def _build_duplicates_tab(self):
         ctrls = ttk.Frame(self.tab_duplicates)
-        ctrls.pack(fill="x", pady=(0, 6))
+        ctrls.pack(fill="x", pady=(0, 8))
 
         ttk.Label(ctrls, text="Min File Size (KB):").pack(side="left", padx=(0, 4))
-        ttk.Entry(ctrls, textvariable=self.min_dup_size_var, width=6).pack(side="left", padx=(0, 15))
+        ttk.Entry(ctrls, textvariable=self.min_dup_size_var, width=6).pack(side="left", padx=(0, 16))
 
-        self.btn_find_dups = ttk.Button(ctrls, text="▶ Scan for Exact Duplicates", command=self._find_duplicates)
-        self.btn_find_dups.pack(side="left", padx=(0, 10))
+        self.btn_find_dups = ttk.Button(ctrls, text="▶ Scan for Exact Duplicates", style="Primary.TButton", command=self._find_duplicates)
+        self.btn_find_dups.pack(side="left", padx=(0, 12))
 
         # Selection strategies
         btn_box = ttk.Frame(ctrls)
         btn_box.pack(side="right")
-        ttk.Button(btn_box, text="Auto-Select: Keep Newest", command=lambda: self._apply_dup_strategy(SelectionStrategy.KEEP_NEWEST)).pack(side="left", padx=3)
+        ttk.Button(btn_box, text="Keep Newest", command=lambda: self._apply_dup_strategy(SelectionStrategy.KEEP_NEWEST)).pack(side="left", padx=3)
         ttk.Button(btn_box, text="Keep Oldest", command=lambda: self._apply_dup_strategy(SelectionStrategy.KEEP_OLDEST)).pack(side="left", padx=3)
         ttk.Button(btn_box, text="Clear", command=self._clear_dup_selection).pack(side="left", padx=3)
 
-        # Table
+        # Duplicate table
         tbl_frame = ttk.Frame(self.tab_duplicates)
         tbl_frame.pack(fill="both", expand=True, pady=4)
 
-        cols = ("select", "group", "file", "size", "folder")
-        self.tree_dups = ttk.Treeview(tbl_frame, columns=cols, show="headings", height=10)
+        cols = ("select", "set_id", "name", "size", "mtime", "path")
+        self.tree_dups = ttk.Treeview(tbl_frame, columns=cols, show="headings", height=11)
         self.tree_dups.heading("select", text="Marked")
-        self.tree_dups.heading("group", text="Group")
-        self.tree_dups.heading("file", text="Filename")
+        self.tree_dups.heading("set_id", text="Set #")
+        self.tree_dups.heading("name", text="File Name")
         self.tree_dups.heading("size", text="Size")
-        self.tree_dups.heading("folder", text="Folder")
+        self.tree_dups.heading("mtime", text="Last Modified")
+        self.tree_dups.heading("path", text="Full Path")
 
-        self.tree_dups.column("select", width=70, anchor="center")
-        self.tree_dups.column("group", width=80, anchor="center")
-        self.tree_dups.column("file", width=260, anchor="w")
+        self.tree_dups.column("select", width=65, anchor="center")
+        self.tree_dups.column("set_id", width=65, anchor="center")
+        self.tree_dups.column("name", width=240, anchor="w")
         self.tree_dups.column("size", width=100, anchor="e")
-        self.tree_dups.column("folder", width=420, anchor="w")
+        self.tree_dups.column("mtime", width=140, anchor="w")
+        self.tree_dups.column("path", width=380, anchor="w")
 
         vsb = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.tree_dups.yview)
         hsb = ttk.Scrollbar(tbl_frame, orient="horizontal", command=self.tree_dups.xview)
@@ -127,38 +139,38 @@ class CleanupView(ttk.Frame):
         tbl_frame.rowconfigure(0, weight=1)
         tbl_frame.columnconfigure(0, weight=1)
 
-        # Toggle selection on click
         self.tree_dups.bind("<Double-1>", self._toggle_dup_item)
 
         # Bottom Action Bar
         act_bar = ttk.Frame(self.tab_duplicates)
-        act_bar.pack(fill="x", pady=(6, 0))
+        act_bar.pack(fill="x", pady=(8, 0))
         self.lbl_dup_summary = ttk.Label(act_bar, text="0 duplicate sets found.", font=("Segoe UI", 9, "bold"))
         self.lbl_dup_summary.pack(side="left")
 
         self.btn_recycle_dups = ttk.Button(
             act_bar, text="🗑 Send Marked Duplicates to Recycle Bin",
-            command=self._recycle_marked_dups, state="disabled"
+            style="Danger.TButton",
+            command=self._execute_dup_cleanup, state="disabled"
         )
         self.btn_recycle_dups.pack(side="right")
 
     def _build_stale_tab(self):
-        opts_box = ttk.LabelFrame(self.tab_stale, text="Cleanup Search Options", padding=8)
-        opts_box.pack(fill="x", pady=(0, 6))
+        opts_box = ttk.LabelFrame(self.tab_stale, text="Cleanup Candidate Categories", style="Card.TLabelframe", padding=10)
+        opts_box.pack(fill="x", pady=(0, 8))
 
-        r1 = ttk.Frame(opts_box)
+        r1 = ttk.Frame(opts_box, style="Surface.TFrame")
         r1.pack(fill="x", pady=2)
-        ttk.Checkbutton(r1, text="Temporary & Cache files (.tmp, .bak, Thumbs.db)", variable=self.opt_temp_var).pack(side="left", padx=(0, 15))
-        ttk.Checkbutton(r1, text="Empty 0-Byte files", variable=self.opt_empty_files_var).pack(side="left", padx=(0, 15))
+        ttk.Checkbutton(r1, text="Temporary & Cache files (.tmp, .bak, Thumbs.db)", variable=self.opt_temp_var).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(r1, text="Empty 0-Byte files", variable=self.opt_empty_files_var).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(r1, text="Empty directories", variable=self.opt_empty_dirs_var).pack(side="left")
 
-        r2 = ttk.Frame(opts_box)
-        r2.pack(fill="x", pady=2)
-        ttk.Checkbutton(r2, text="Old, untouched files older than:", variable=self.opt_old_var).pack(side="left", padx=(0, 4))
+        r2 = ttk.Frame(opts_box, style="Surface.TFrame")
+        r2.pack(fill="x", pady=4)
+        ttk.Checkbutton(r2, text="Old files untouched for more than:", variable=self.opt_old_var).pack(side="left", padx=(0, 4))
         ttk.Entry(r2, textvariable=self.old_days_var, width=5).pack(side="left", padx=(0, 4))
         ttk.Label(r2, text="days").pack(side="left", padx=(0, 20))
 
-        self.btn_scan_stale = ttk.Button(r2, text="▶ Scan for Cleanup Items", command=self._scan_stale)
+        self.btn_scan_stale = ttk.Button(r2, text="▶ Scan for Cleanup Items", style="Primary.TButton", command=self._scan_stale)
         self.btn_scan_stale.pack(side="right")
 
         # Table
@@ -174,12 +186,12 @@ class CleanupView(ttk.Frame):
         self.tree_stale.heading("reason", text="Recommendation Reason")
         self.tree_stale.heading("path", text="Full Path")
 
-        self.tree_stale.column("select", width=70, anchor="center")
+        self.tree_stale.column("select", width=65, anchor="center")
         self.tree_stale.column("cat", width=120, anchor="w")
         self.tree_stale.column("name", width=200, anchor="w")
         self.tree_stale.column("size", width=90, anchor="e")
         self.tree_stale.column("reason", width=220, anchor="w")
-        self.tree_stale.column("path", width=360, anchor="w")
+        self.tree_stale.column("path", width=380, anchor="w")
 
         vsb = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.tree_stale.yview)
         hsb = ttk.Scrollbar(tbl_frame, orient="horizontal", command=self.tree_stale.xview)
@@ -195,7 +207,7 @@ class CleanupView(ttk.Frame):
 
         # Action Bar
         act_bar2 = ttk.Frame(self.tab_stale)
-        act_bar2.pack(fill="x", pady=(6, 0))
+        act_bar2.pack(fill="x", pady=(8, 0))
         self.lbl_stale_summary = ttk.Label(act_bar2, text="0 cleanup items found.", font=("Segoe UI", 9, "bold"))
         self.lbl_stale_summary.pack(side="left")
 
@@ -203,7 +215,8 @@ class CleanupView(ttk.Frame):
         ttk.Button(act_bar2, text="Clear All", command=self._clear_stale_selection).pack(side="left")
 
         self.btn_recycle_stale = ttk.Button(
-            act_bar2, text="🗑 Clean Marked Items (Recycle Bin / Delete Empty Dirs)",
+            act_bar2, text="🗑 Clean Marked Items (Recycle Bin / Prune Empty Dirs)",
+            style="Danger.TButton",
             command=self._execute_stale_cleanup, state="disabled"
         )
         self.btn_recycle_stale.pack(side="right")
@@ -213,7 +226,7 @@ class CleanupView(ttk.Frame):
         if selected:
             self.folder_var.set(selected)
 
-    # --- Duplicate Finder Logic ---
+    # --- Background Duplicate Scanner ---
     def _find_duplicates(self):
         target = self.folder_var.get().strip()
         if not target or not Path(target).is_dir():
@@ -225,79 +238,140 @@ class CleanupView(ttk.Frame):
         except ValueError:
             min_kb = 1
 
-        self.status_var.set("Scanning for duplicates (3-stage verification)...")
-        self.update_idletasks()
+        self.btn_find_dups.config(state="disabled")
+        self.progress_bar.start(10)
+        self.status_var.set("Scanning for duplicates (3-stage size & hash verification in background)...")
 
-        groups = self.service.find_duplicates(target, min_size_bytes=min_kb * 1024)
+        def _task(cancel_event, queue):
+            return self.service.find_duplicates(target, min_size_bytes=min_kb * 1024)
+
+        self.worker.start(
+            target=_task,
+            on_complete=self._on_duplicates_found,
+            on_error=self._on_duplicates_error,
+            thread_name="OrganixDuplicateWorker"
+        )
+
+    def _on_duplicates_found(self, groups: list[DuplicateGroup]):
+        self.progress_bar.stop()
+        self.btn_find_dups.config(state="normal")
         self.duplicate_groups = groups
         self.selected_duplicate_paths.clear()
 
-        self._render_duplicates()
-
-    def _render_duplicates(self):
         for item in self.tree_dups.get_children():
             self.tree_dups.delete(item)
 
-        total_dups = sum(g.duplicate_count for g in self.duplicate_groups)
-        total_recov = sum(g.recoverable_bytes for g in self.duplicate_groups)
+        total_dups = sum(g.duplicate_count for g in groups)
+        total_recov = sum(g.recoverable_bytes for g in groups)
 
         self.lbl_dup_summary.config(
-            text=f"Found {len(self.duplicate_groups)} duplicate sets ({total_dups} redundant files, {format_size(total_recov)} recoverable)"
+            text=f"Found {len(groups)} duplicate sets ({total_dups} redundant files, {format_size(total_recov)} recoverable)"
         )
-        self.status_var.set(f"Found {len(self.duplicate_groups)} duplicate sets.")
+        self.status_var.set(f"Found {len(groups)} duplicate sets. Double-click to mark files for removal.")
 
-        for g_idx, group in enumerate(self.duplicate_groups, start=1):
+        rows = []
+        for g_idx, group in enumerate(groups, start=1):
             for p in group.files:
-                is_marked = p in self.selected_duplicate_paths
-                mark_str = "🗑 [YES]" if is_marked else "— [Keep]"
-                self.tree_dups.insert(
-                    "", "end",
-                    iid=str(p),
-                    values=(mark_str, f"Set #{g_idx}", p.name, group.formatted_size, str(p.parent))
-                )
+                sz = p.stat().st_size if p.exists() else group.file_size
+                mtime_str = ""
+                try:
+                    import time
+                    mtime_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.stat().st_mtime))
+                except OSError:
+                    pass
+                rows.append(("[ ]", f"Set {g_idx}", p.name, format_size(sz), mtime_str, str(p)))
 
-        self.btn_recycle_dups.config(state="normal" if self.selected_duplicate_paths else "disabled")
+        chunked_tree_insert(self.tree_dups, rows, chunk_size=50)
+
+    def _on_duplicates_error(self, err_msg: str):
+        self.progress_bar.stop()
+        self.btn_find_dups.config(state="normal")
+        self.status_var.set(f"Duplicate scan failed: {err_msg}")
+        messagebox.showerror("Scan Error", err_msg)
 
     def _toggle_dup_item(self, event):
         item_id = self.tree_dups.focus()
         if not item_id:
             return
-        p = Path(item_id)
+        vals = list(self.tree_dups.item(item_id, "values"))
+        if not vals:
+            return
+
+        p = Path(vals[5])
         if p in self.selected_duplicate_paths:
             self.selected_duplicate_paths.remove(p)
+            vals[0] = "[ ]"
         else:
             self.selected_duplicate_paths.add(p)
-        self._render_duplicates()
+            vals[0] = "[✔]"
+
+        self.tree_dups.item(item_id, values=vals)
+        self._update_dup_action_btn()
 
     def _apply_dup_strategy(self, strategy: SelectionStrategy):
-        self.selected_duplicate_paths.clear()
-        for g in self.duplicate_groups:
-            removable = DuplicateFinder.select_removable_files(g, strategy)
-            self.selected_duplicate_paths.update(removable)
-        self._render_duplicates()
+        from organix.modules.cleanup.duplicates import DuplicateFinder
+        marked = DuplicateFinder.auto_mark_duplicates(self.duplicate_groups, strategy)
+        self.selected_duplicate_paths = marked
+
+        for item_id in self.tree_dups.get_children():
+            vals = list(self.tree_dups.item(item_id, "values"))
+            p = Path(vals[5])
+            vals[0] = "[✔]" if p in marked else "[ ]"
+            self.tree_dups.item(item_id, values=vals)
+
+        self._update_dup_action_btn()
 
     def _clear_dup_selection(self):
         self.selected_duplicate_paths.clear()
-        self._render_duplicates()
+        for item_id in self.tree_dups.get_children():
+            vals = list(self.tree_dups.item(item_id, "values"))
+            vals[0] = "[ ]"
+            self.tree_dups.item(item_id, values=vals)
+        self._update_dup_action_btn()
 
-    def _recycle_marked_dups(self):
+    def _update_dup_action_btn(self):
+        count = len(self.selected_duplicate_paths)
+        if count > 0:
+            self.btn_recycle_dups.config(state="normal", text=f"🗑 Send {count} Marked Files to Recycle Bin")
+        else:
+            self.btn_recycle_dups.config(state="disabled", text="🗑 Send Marked Duplicates to Recycle Bin")
+
+    def _execute_dup_cleanup(self):
         if not self.selected_duplicate_paths:
             return
 
+        count = len(self.selected_duplicate_paths)
         confirm = messagebox.askyesno(
             "Confirm Recycle Bin Cleanup",
-            f"Send {len(self.selected_duplicate_paths)} marked duplicate file(s) to the Windows Recycle Bin?\n\n"
-            "Original master copies will be safely preserved.\n"
-            "This operation will be recorded in Operation History and can be undone."
+            f"Send {count} marked duplicate file(s) to the Windows Recycle Bin?\n\n"
+            "Safety: Files will be safely recoverable from the Windows Recycle Bin.",
         )
         if not confirm:
             return
 
-        res = self.service.execute_cleanup(files_to_recycle=list(self.selected_duplicate_paths))
-        messagebox.showinfo("Cleanup Complete", f"Sent {res.trashed_count} duplicate files to the Recycle Bin.")
+        paths_to_trash = list(self.selected_duplicate_paths)
+        self.btn_recycle_dups.config(state="disabled")
+        self.progress_bar.start(10)
+        self.status_var.set(f"Moving {count} duplicates to Recycle Bin in background...")
+
+        def _trash_task(cancel_event, queue):
+            return self.service.clean_duplicates(paths_to_trash)
+
+        self.worker.start(
+            target=_trash_task,
+            on_complete=self._on_dup_cleanup_complete,
+            on_error=self._on_duplicates_error,
+            thread_name="OrganixDupCleanupWorker"
+        )
+
+    def _on_dup_cleanup_complete(self, res):
+        self.progress_bar.stop()
+        self.selected_duplicate_paths.clear()
+        self._update_dup_action_btn()
+        messagebox.showinfo("Cleanup Finished", f"Successfully sent {res.trashed_count} duplicate file(s) to the Recycle Bin.")
         self._find_duplicates()
 
-    # --- Stale & Empty Cleanup Logic ---
+    # --- Background Stale Item Scanner ---
     def _scan_stale(self):
         target = self.folder_var.get().strip()
         if not target or not Path(target).is_dir():
@@ -305,95 +379,133 @@ class CleanupView(ttk.Frame):
             return
 
         try:
-            old_days = int(self.old_days_var.get().strip())
+            days = int(self.old_days_var.get().strip())
         except ValueError:
-            old_days = 90
+            days = 90
 
-        self.status_var.set("Scanning for cleanup opportunities...")
-        self.update_idletasks()
+        self.btn_scan_stale.config(state="disabled")
+        self.progress_bar.start(10)
+        self.status_var.set("Scanning for cleanup candidates in background...")
 
-        items = self.service.find_stale_items(
-            root_dir=target,
-            find_temp=self.opt_temp_var.get(),
-            find_empty_files=self.opt_empty_files_var.get(),
-            find_empty_dirs=self.opt_empty_dirs_var.get(),
-            find_old=self.opt_old_var.get(),
-            old_days_threshold=old_days,
-        )
-        self.stale_items = items
-        self.selected_stale_paths = set(item.path for item in items)  # select all by default for user review
-
-        self._render_stale()
-
-    def _render_stale(self):
-        for item in self.tree_stale.get_children():
-            self.tree_stale.delete(item)
-
-        total_size = sum(it.size for it in self.stale_items)
-        self.lbl_stale_summary.config(
-            text=f"Found {len(self.stale_items)} cleanup items ({format_size(total_size)})"
-        )
-        self.status_var.set(f"Found {len(self.stale_items)} items. Double-click row to toggle selection.")
-
-        for it in self.stale_items:
-            is_marked = it.path in self.selected_stale_paths
-            mark_str = "🗑 [YES]" if is_marked else "— [Skip]"
-            cat_label = {
-                CleanupCategory.TEMP_FILE: "Temp / Cache",
-                CleanupCategory.EMPTY_FILE: "0-Byte File",
-                CleanupCategory.EMPTY_DIR: "Empty Folder",
-                CleanupCategory.OLD_UNUSED: "Old File",
-            }.get(it.category, str(it.category))
-
-            self.tree_stale.insert(
-                "", "end",
-                iid=str(it.path),
-                values=(mark_str, cat_label, it.path.name, it.formatted_size, it.reason, str(it.path))
+        def _task(cancel_event, queue):
+            return self.service.find_cleanup_candidates(
+                target,
+                include_temp=self.opt_temp_var.get(),
+                include_empty_files=self.opt_empty_files_var.get(),
+                include_empty_dirs=self.opt_empty_dirs_var.get(),
+                include_old_files=self.opt_old_var.get(),
+                old_threshold_days=days,
             )
 
-        self.btn_recycle_stale.config(state="normal" if self.selected_stale_paths else "disabled")
+        self.worker.start(
+            target=_task,
+            on_complete=self._on_stale_found,
+            on_error=self._on_stale_error,
+            thread_name="OrganixStaleScanWorker"
+        )
+
+    def _on_stale_found(self, items: list[CleanupItem]):
+        self.progress_bar.stop()
+        self.btn_scan_stale.config(state="normal")
+        self.stale_items = items
+        self.selected_stale_paths.clear()
+
+        for it in self.tree_stale.get_children():
+            self.tree_stale.delete(it)
+
+        self.lbl_stale_summary.config(text=f"Found {len(items)} cleanup candidate(s).")
+        self.status_var.set(f"Found {len(items)} cleanup items. Double-click to mark items for removal.")
+
+        rows = []
+        for item in items:
+            cat_name = {
+                CleanupCategory.TEMP_FILE: "Temp File",
+                CleanupCategory.EMPTY_FILE: "Empty File",
+                CleanupCategory.EMPTY_DIR: "Empty Folder",
+                CleanupCategory.OLD_FILE: "Old / Inactive",
+            }.get(item.category, "Junk")
+            rows.append(("[ ]", cat_name, item.name, format_size(item.size), item.reason, str(item.path)))
+
+        chunked_tree_insert(self.tree_stale, rows, chunk_size=50)
+
+    def _on_stale_error(self, err_msg: str):
+        self.progress_bar.stop()
+        self.btn_scan_stale.config(state="normal")
+        self.status_var.set(f"Scan failed: {err_msg}")
+        messagebox.showerror("Scan Error", err_msg)
 
     def _toggle_stale_item(self, event):
         item_id = self.tree_stale.focus()
         if not item_id:
             return
-        p = Path(item_id)
+        vals = list(self.tree_stale.item(item_id, "values"))
+        if not vals:
+            return
+
+        p = Path(vals[5])
         if p in self.selected_stale_paths:
             self.selected_stale_paths.remove(p)
+            vals[0] = "[ ]"
         else:
             self.selected_stale_paths.add(p)
-        self._render_stale()
+            vals[0] = "[✔]"
+
+        self.tree_stale.item(item_id, values=vals)
+        self._update_stale_action_btn()
 
     def _select_all_stale(self):
-        self.selected_stale_paths = set(it.path for it in self.stale_items)
-        self._render_stale()
+        self.selected_stale_paths = {item.path for item in self.stale_items}
+        for item_id in self.tree_stale.get_children():
+            vals = list(self.tree_stale.item(item_id, "values"))
+            vals[0] = "[✔]"
+            self.tree_stale.item(item_id, values=vals)
+        self._update_stale_action_btn()
 
     def _clear_stale_selection(self):
         self.selected_stale_paths.clear()
-        self._render_stale()
+        for item_id in self.tree_stale.get_children():
+            vals = list(self.tree_stale.item(item_id, "values"))
+            vals[0] = "[ ]"
+            self.tree_stale.item(item_id, values=vals)
+        self._update_stale_action_btn()
+
+    def _update_stale_action_btn(self):
+        count = len(self.selected_stale_paths)
+        if count > 0:
+            self.btn_recycle_stale.config(state="normal", text=f"🗑 Clean {count} Marked Items")
+        else:
+            self.btn_recycle_stale.config(state="disabled", text="🗑 Clean Marked Items")
 
     def _execute_stale_cleanup(self):
         if not self.selected_stale_paths:
             return
 
-        files = [p for p in self.selected_stale_paths if p.is_file()]
-        dirs = [p for p in self.selected_stale_paths if p.is_dir()]
-
+        count = len(self.selected_stale_paths)
         confirm = messagebox.askyesno(
-            "Confirm Cleanup Execution",
-            f"Process {len(files)} files (send to Recycle Bin) and {len(dirs)} empty folders (remove)?\n\n"
-            "This operation will be logged to Operation History."
+            "Confirm Cleanup",
+            f"Process {count} item(s)?\nFiles will be routed to the Windows Recycle Bin.\nEmpty directories will be removed.",
         )
         if not confirm:
             return
 
-        res = self.service.execute_cleanup(
-            files_to_recycle=files,
-            empty_dirs_to_remove=dirs,
+        selected_items = [it for it in self.stale_items if it.path in self.selected_stale_paths]
+        self.btn_recycle_stale.config(state="disabled")
+        self.progress_bar.start(10)
+        self.status_var.set(f"Cleaning {count} items in background...")
+
+        def _exec_task(cancel_event, queue):
+            return self.service.execute_cleanup(selected_items)
+
+        self.worker.start(
+            target=_exec_task,
+            on_complete=self._on_stale_cleanup_complete,
+            on_error=self._on_stale_error,
+            thread_name="OrganixStaleCleanupWorker"
         )
 
-        messagebox.showinfo(
-            "Cleanup Complete",
-            f"Recycled {res.trashed_count} files.\nRemoved {res.deleted_dirs_count} empty folders."
-        )
+    def _on_stale_cleanup_complete(self, summary):
+        self.progress_bar.stop()
+        self.selected_stale_paths.clear()
+        self._update_stale_action_btn()
+        messagebox.showinfo("Cleanup Finished", f"Successfully trashed {summary.trashed_files_count} file(s) and pruned {summary.pruned_dirs_count} empty folder(s).")
         self._scan_stale()

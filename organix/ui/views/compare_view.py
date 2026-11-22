@@ -1,5 +1,6 @@
 """
-Folder Comparison View Panel.
+Modern Folder Comparison & Synchronization View Panel.
+Thread-safe background recursive folder diffing, hash verification, and safe mirror sync.
 """
 
 from __future__ import annotations
@@ -10,138 +11,149 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
-from organix.modules.compare.service import ComparisonStatus, FolderComparer, FolderComparisonReport
+from organix.core.taxonomy import format_size
+from organix.modules.compare.service import (
+    ComparisonStatus,
+    FileDiffItem,
+    FolderComparer,
+    FolderComparisonReport,
+)
+from organix.ui.worker import AsyncWorker, chunked_tree_insert
 
 
 class CompareView(ttk.Frame):
     """
-    Folder Comparison View Panel.
-    Allows comparing two directory trees, viewing file discrepancies,
-    and safely synchronizing missing files with collision protection.
+    Folder Comparison & Synchronization Workspace.
     """
 
     def __init__(self, parent: ttk.Widget):
         super().__init__(parent)
+        self.worker = AsyncWorker(self)
+
         self.folder_a_var = tk.StringVar(value=os.getcwd())
         self.folder_b_var = tk.StringVar()
         self.use_hash_var = tk.BooleanVar(value=False)
-        self.filter_var = tk.StringVar(value="All")
+        self.filter_var = tk.StringVar(value="All Items")
         self.status_var = tk.StringVar(value="Select Folder A and Folder B, then click 'Compare Folders'.")
 
-        self.kpi_ident_var = tk.StringVar(value="—")
-        self.kpi_mod_var = tk.StringVar(value="—")
-        self.kpi_only_a_var = tk.StringVar(value="—")
-        self.kpi_only_b_var = tk.StringVar(value="—")
+        self.kpi_ident_var = tk.StringVar(value="0")
+        self.kpi_mod_var = tk.StringVar(value="0")
+        self.kpi_only_a_var = tk.StringVar(value="0")
+        self.kpi_only_b_var = tk.StringVar(value="0")
 
         self.current_report: Optional[FolderComparisonReport] = None
 
         self._build_ui()
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=12)
-        outer.pack(fill="both", expand=True)
+        container = ttk.Frame(self, padding=16)
+        container.pack(fill="both", expand=True)
 
         # 1. Header
+        header = ttk.Frame(container)
+        header.pack(fill="x", pady=(0, 12))
+        ttk.Label(header, text="Folder Comparison & Safe Sync", style="PageTitle.TLabel").pack(anchor="w")
         ttk.Label(
-            outer,
-            text="Folder Comparison — Two-Way Directory Diff & Safe Sync",
-            font=("Segoe UI", 14, "bold"),
-            foreground="#1A237E"
-        ).pack(anchor="w", pady=(0, 6))
+            header,
+            text="Identify structural diffs, missing files, and modified timestamps between directories",
+            style="PageSubtitle.TLabel"
+        ).pack(anchor="w", pady=(2, 0))
 
-        # 2. Path Selectors
-        paths_frame = ttk.LabelFrame(outer, text="Folders to Compare", padding=10)
-        paths_frame.pack(fill="x", pady=4)
+        # 2. Controls Card
+        card = ttk.LabelFrame(container, text="Comparison Paths & Parameters", style="Card.TLabelframe", padding=12)
+        card.pack(fill="x", pady=(0, 10))
 
-        # Folder A
-        row_a = ttk.Frame(paths_frame)
-        row_a.pack(fill="x", pady=2)
-        ttk.Label(row_a, text="Folder A:", width=10).pack(side="left")
-        ttk.Entry(row_a, textvariable=self.folder_a_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ttk.Button(row_a, text="Browse A...", command=lambda: self._browse("A")).pack(side="left")
+        # Row 1: Folder A
+        r1 = ttk.Frame(card, style="Surface.TFrame")
+        r1.pack(fill="x", pady=(0, 6))
+        ttk.Label(r1, text="Folder A (Base):", style="CardTitle.TLabel", width=16).pack(side="left")
+        ttk.Entry(r1, textvariable=self.folder_a_var, font=("Segoe UI", 9)).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(r1, text="Browse A...", command=lambda: self._browse("A")).pack(side="left")
 
-        # Folder B
-        row_b = ttk.Frame(paths_frame)
-        row_b.pack(fill="x", pady=2)
-        ttk.Label(row_b, text="Folder B:", width=10).pack(side="left")
-        ttk.Entry(row_b, textvariable=self.folder_b_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ttk.Button(row_b, text="Browse B...", command=lambda: self._browse("B")).pack(side="left")
+        # Row 2: Folder B
+        r2 = ttk.Frame(card, style="Surface.TFrame")
+        r2.pack(fill="x", pady=(0, 8))
+        ttk.Label(r2, text="Folder B (Target):", style="CardTitle.TLabel", width=16).pack(side="left")
+        ttk.Entry(r2, textvariable=self.folder_b_var, font=("Segoe UI", 9)).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(r2, text="Browse B...", command=lambda: self._browse("B")).pack(side="left")
 
-        # Options & Compare Action
-        opt_row = ttk.Frame(paths_frame)
-        opt_row.pack(fill="x", pady=(6, 0))
-        ttk.Checkbutton(opt_row, text="Verify Content with SHA-256 Hashes (Slower but 100% Exact)", variable=self.use_hash_var).pack(side="left")
+        # Row 3: Action Buttons & Options
+        r3 = ttk.Frame(card, style="Surface.TFrame")
+        r3.pack(fill="x")
 
-        self.btn_compare = ttk.Button(opt_row, text="▶ Compare Folders", command=self._start_compare)
-        self.btn_compare.pack(side="right", padx=(0, 4))
+        ttk.Checkbutton(r3, text="Verify File Hashes (Thorough SHA-256)", variable=self.use_hash_var).pack(side="left", padx=(0, 16))
 
-        # 3. KPI Summary
-        kpi_frame = ttk.Frame(outer, padding=(0, 6))
-        kpi_frame.pack(fill="x")
-        for i in range(4):
-            kpi_frame.columnconfigure(i, weight=1)
-
-        self._create_kpi_card(kpi_frame, 0, "Identical Files", self.kpi_ident_var)
-        self._create_kpi_card(kpi_frame, 1, "Modified Files", self.kpi_mod_var)
-        self._create_kpi_card(kpi_frame, 2, "Only in Folder A", self.kpi_only_a_var)
-        self._create_kpi_card(kpi_frame, 3, "Only in Folder B", self.kpi_only_b_var)
-
-        # 4. Filter Toolbar & Actions
-        filter_bar = ttk.Frame(outer)
-        filter_bar.pack(fill="x", pady=4)
-
-        ttk.Label(filter_bar, text="Filter:").pack(side="left", padx=(0, 6))
-        for flt in ("All", "Differences Only", "Only in A", "Only in B", "Modified", "Identical"):
-            ttk.Radiobutton(
-                filter_bar, text=flt, value=flt,
-                variable=self.filter_var,
-                command=self._apply_filter
-            ).pack(side="left", padx=4)
+        self.btn_compare = ttk.Button(r3, text="⚖️ Compare Folders", style="Primary.TButton", command=self._start_compare)
+        self.btn_compare.pack(side="left", padx=(0, 8))
 
         self.btn_sync_a_to_b = ttk.Button(
-            filter_bar, text="Copy A's Missing Files to B",
-            command=lambda: self._sync_missing("A_TO_B"), state="disabled"
+            r3, text="➡ Sync Missing A -> B", command=self._sync_a_to_b, state="disabled"
         )
-        self.btn_sync_a_to_b.pack(side="right", padx=4)
+        self.btn_sync_a_to_b.pack(side="left", padx=(0, 16))
 
-        # 5. Table
-        table_frame = ttk.Frame(outer)
-        table_frame.pack(fill="both", expand=True, pady=4)
+        ttk.Label(r3, text="View Filter:").pack(side="left", padx=(10, 4))
+        filter_combo = ttk.Combobox(
+            r3,
+            textvariable=self.filter_var,
+            values=["All Items", "Differences Only", "Only in A", "Only in B", "Modified", "Identical"],
+            state="readonly",
+            width=16
+        )
+        filter_combo.pack(side="left")
+        filter_combo.bind("<<ComboboxSelected>>", lambda e: self._apply_filter())
+
+        # 3. Progress Bar & Status
+        self.progress_bar = ttk.Progressbar(container, mode="indeterminate")
+        self.progress_bar.pack(fill="x", pady=(0, 4))
+        self.lbl_status = ttk.Label(container, textvariable=self.status_var, style="PageSubtitle.TLabel")
+        self.lbl_status.pack(anchor="w", pady=(0, 8))
+
+        # 4. KPI Summary Cards
+        kpi_row = ttk.Frame(container)
+        kpi_row.pack(fill="x", pady=(0, 10))
+        for i in range(4):
+            kpi_row.columnconfigure(i, weight=1)
+
+        self._build_kpi_card(kpi_row, 0, "IDENTICAL FILES", self.kpi_ident_var)
+        self._build_kpi_card(kpi_row, 1, "MODIFIED FILES", self.kpi_mod_var)
+        self._build_kpi_card(kpi_row, 2, "ONLY IN FOLDER A", self.kpi_only_a_var)
+        self._build_kpi_card(kpi_row, 3, "ONLY IN FOLDER B", self.kpi_only_b_var)
+
+        # 5. Diff Table
+        tbl_card = ttk.LabelFrame(container, text="Folder Comparison Differences", style="Card.TLabelframe", padding=10)
+        tbl_card.pack(fill="both", expand=True)
 
         cols = ("path", "status", "size_a", "size_b")
-        self.table = ttk.Treeview(table_frame, columns=cols, show="headings", height=12)
+        self.table = ttk.Treeview(tbl_card, columns=cols, show="headings", height=12)
         self.table.heading("path", text="Relative File Path")
         self.table.heading("status", text="Comparison Status")
         self.table.heading("size_a", text="Size in A")
         self.table.heading("size_b", text="Size in B")
 
-        self.table.column("path", width=500, anchor="w")
+        self.table.column("path", width=520, anchor="w")
         self.table.column("status", width=180, anchor="w")
         self.table.column("size_a", width=120, anchor="e")
         self.table.column("size_b", width=120, anchor="e")
 
-        vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
-        hsb = ttk.Scrollbar(table_frame, orient="horizontal", command=self.table.xview)
+        vsb = ttk.Scrollbar(tbl_card, orient="vertical", command=self.table.yview)
+        hsb = ttk.Scrollbar(tbl_card, orient="horizontal", command=self.table.xview)
         self.table.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
 
         self.table.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
-        table_frame.rowconfigure(0, weight=1)
-        table_frame.columnconfigure(0, weight=1)
+        tbl_card.rowconfigure(0, weight=1)
+        tbl_card.columnconfigure(0, weight=1)
 
-        # 6. Status Label
-        ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 9)).pack(anchor="w", pady=(4, 0))
-
-    def _create_kpi_card(self, parent: ttk.Widget, col: int, title: str, var: tk.StringVar):
-        card = ttk.LabelFrame(parent, text=title, padding=6)
-        card.grid(row=0, column=col, padx=3, sticky="nsew")
-        lbl = ttk.Label(card, textvariable=var, font=("Segoe UI", 12, "bold"), anchor="center")
+    def _build_kpi_card(self, parent: ttk.Widget, col: int, title: str, var: tk.StringVar):
+        card = ttk.LabelFrame(parent, text=title, style="Card.TLabelframe", padding=8)
+        card.grid(row=0, column=col, padx=4, sticky="nsew")
+        lbl = ttk.Label(card, textvariable=var, style="KpiValue.TLabel", anchor="center")
         lbl.pack(fill="both", expand=True)
 
     def _browse(self, target: str):
-        current = self.folder_a_var.get() if target == "A" else self.folder_b_var.get()
-        selected = filedialog.askdirectory(initialdir=current or os.getcwd())
+        curr = self.folder_a_var.get() if target == "A" else self.folder_b_var.get()
+        selected = filedialog.askdirectory(initialdir=curr or os.getcwd())
         if selected:
             if target == "A":
                 self.folder_a_var.set(selected)
@@ -162,21 +174,27 @@ class CompareView(ttk.Frame):
             messagebox.showwarning("Same Folders", "Folder A and Folder B point to the exact same path.")
             return
 
-        self.status_var.set("Comparing folders...")
+        use_hash = self.use_hash_var.get()
         self.btn_compare.config(state="disabled")
-        self.update_idletasks()
+        self.btn_sync_a_to_b.config(state="disabled")
+        self.progress_bar.start(10)
+        self.status_var.set("Comparing folders in background...")
 
-        try:
-            report = FolderComparer.compare(fa, fb, use_hash=self.use_hash_var.get())
-            self.current_report = report
-            self._render_report(report)
-        except Exception as exc:
-            messagebox.showerror("Comparison Error", str(exc))
-            self.status_var.set(f"Error: {exc}")
-        finally:
-            self.btn_compare.config(state="normal")
+        def _task(cancel_event, queue):
+            return FolderComparer.compare(fa, fb, use_hash=use_hash)
 
-    def _render_report(self, report: FolderComparisonReport):
+        self.worker.start(
+            target=_task,
+            on_complete=self._on_compare_complete,
+            on_error=self._on_compare_error,
+            thread_name="OrganixCompareWorker"
+        )
+
+    def _on_compare_complete(self, report: FolderComparisonReport):
+        self.progress_bar.stop()
+        self.btn_compare.config(state="normal")
+        self.current_report = report
+
         self.kpi_ident_var.set(f"{report.identical_count:,}")
         self.kpi_mod_var.set(f"{report.modified_count:,}")
         self.kpi_only_a_var.set(f"{report.only_in_a_count:,}")
@@ -184,12 +202,18 @@ class CompareView(ttk.Frame):
 
         self.status_var.set(
             f"Comparison complete in {report.elapsed_seconds}s. "
-            f"Found {report.identical_count} identical, {report.modified_count} modified, "
-            f"{report.only_in_a_count} only in A, {report.only_in_b_count} only in B."
+            f"Identical: {report.identical_count}, Modified: {report.modified_count}, "
+            f"Only in A: {report.only_in_a_count}, Only in B: {report.only_in_b_count}."
         )
 
         self.btn_sync_a_to_b.config(state="normal" if report.only_in_a_count > 0 else "disabled")
         self._apply_filter()
+
+    def _on_compare_error(self, err_msg: str):
+        self.progress_bar.stop()
+        self.btn_compare.config(state="normal")
+        self.status_var.set(f"Comparison error: {err_msg}")
+        messagebox.showerror("Comparison Error", err_msg)
 
     def _apply_filter(self):
         if not self.current_report:
@@ -199,8 +223,8 @@ class CompareView(ttk.Frame):
             self.table.delete(item)
 
         flt = self.filter_var.get()
+        rows = []
         for diff in self.current_report.items:
-            # Check filter criteria
             if flt == "Differences Only" and diff.status == ComparisonStatus.IDENTICAL:
                 continue
             elif flt == "Only in A" and diff.status != ComparisonStatus.ONLY_IN_A:
@@ -219,35 +243,46 @@ class CompareView(ttk.Frame):
                 ComparisonStatus.ONLY_IN_B: "➡ Only in Folder B",
             }.get(diff.status, str(diff.status))
 
-            self.table.insert(
-                "", "end",
-                values=(str(diff.relative_path), status_label, diff.formatted_size_a, diff.formatted_size_b)
-            )
+            rows.append((diff.relative_path, status_label, format_size(diff.size_a), format_size(diff.size_b)))
 
-    def _sync_missing(self, direction: str):
-        if not self.current_report:
+        chunked_tree_insert(self.table, rows, chunk_size=50)
+
+    def _sync_a_to_b(self):
+        if not self.current_report or self.current_report.only_in_a_count == 0:
             return
 
-        missing_in_b = [d for d in self.current_report.items if d.status == ComparisonStatus.ONLY_IN_A]
-        if not missing_in_b:
-            messagebox.showinfo("Nothing to Sync", "No files are missing in Folder B.")
-            return
-
+        count = self.current_report.only_in_a_count
         confirm = messagebox.askyesno(
-            "Confirm Synchronization",
-            f"Copy {len(missing_in_b)} missing file(s) from Folder A into Folder B?\n\n"
-            f"Destination: {self.current_report.folder_b}\n\n"
-            "Existing files will not be overwritten (unique naming applied if necessary).\n"
-            "This operation will be logged to History and can be undone."
+            "Confirm Safe Synchronization",
+            f"Copy {count} missing file(s) from Folder A into Folder B?\n\n"
+            "Safety: Existing files in Folder B will never be overwritten.",
         )
         if not confirm:
             return
 
-        copied = FolderComparer.sync_missing_files(
-            source_root=self.current_report.folder_a,
-            dest_root=self.current_report.folder_b,
-            items_to_copy=missing_in_b,
+        report = self.current_report
+        self.btn_sync_a_to_b.config(state="disabled")
+        self.progress_bar.start(10)
+        self.status_var.set(f"Syncing {count} files in background...")
+
+        def _sync_task(cancel_event, queue):
+            return FolderComparer.safe_sync_missing_to_target(report)
+
+        self.worker.start(
+            target=_sync_task,
+            on_complete=self._on_sync_complete,
+            on_error=self._on_compare_error,
+            thread_name="OrganixSyncWorker"
         )
 
-        messagebox.showinfo("Sync Complete", f"Successfully copied {copied} file(s) into Folder B.")
-        self._start_compare()  # Re-run comparison
+    def _on_sync_complete(self, res):
+        self.progress_bar.stop()
+        copied, failed, errors = res
+        msg = f"Synchronized {copied} file(s) into Folder B."
+        if failed > 0:
+            msg += f" ({failed} errors)"
+            messagebox.showwarning("Sync Completed with Issues", msg + "\n\n" + "\n".join(errors[:10]))
+        else:
+            messagebox.showinfo("Sync Complete", msg)
+
+        self._start_compare()

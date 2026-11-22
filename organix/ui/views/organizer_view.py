@@ -1,150 +1,124 @@
 """
-Smart File Organizer View Panel.
-Refactored from original/file_organizer_v2_2.py with decoupled service orchestration.
+Modern Smart File Organizer View Panel.
+Thread-safe background analysis and movement execution with chunked preview loading.
 """
 
 from __future__ import annotations
 
+import os
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 from organix.modules.organizer.rules import OrganizationPlan
-from organix.modules.organizer.service import OrganizerService
+from organix.modules.organizer.service import ExecutionSummary, OrganizerService
+from organix.ui.worker import AsyncWorker, chunked_tree_insert
 
 
 class OrganizerView(ttk.Frame):
     """
-    Smart File Organizer View Panel.
-    
-    Provides:
-    - Target directory browsing
-    - Threshold configuration and extension filtering
-    - Two-step workflow: 1. Analyze / Preview -> 2. Confirm & Move
-    - Live Treeview table with dual scrollbars
-    - Non-overwriting safe destination resolution
+    Smart File Organizer Workspace.
+    Automates creator-based sorting with non-blocking analysis and atomic execution.
     """
 
     def __init__(self, parent: ttk.Widget, service: Optional[OrganizerService] = None):
         super().__init__(parent)
         self.service = service or OrganizerService()
+        self.worker = AsyncWorker(self)
 
-        self.folder_var = tk.StringVar()
+        self.folder_var = tk.StringVar(value=os.getcwd())
         self.threshold_var = tk.StringVar(value="5")
         self.extensions_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="Select the folder containing your media files.")
+        self.status_var = tk.StringVar(value="Select folder containing media files and click '1. Analyze / Preview'.")
 
         self.current_plan: Optional[OrganizationPlan] = None
 
         self._build_ui()
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=12)
-        outer.pack(fill="both", expand=True)
+        container = ttk.Frame(self, padding=16)
+        container.pack(fill="both", expand=True)
 
-        # 1. Title Banner
+        # 1. Page Header
+        header = ttk.Frame(container)
+        header.pack(fill="x", pady=(0, 12))
+        ttk.Label(header, text="Smart File Organizer", style="PageTitle.TLabel").pack(anchor="w")
         ttk.Label(
-            outer,
-            text="Smart File Organizer — Group by Creator Name",
-            font=("Segoe UI", 14, "bold"),
-            foreground="#1A237E"
-        ).pack(anchor="w", pady=(0, 8))
+            header,
+            text="Group media files automatically by creator handle and common surname heuristics",
+            style="PageSubtitle.TLabel"
+        ).pack(anchor="w", pady=(2, 0))
 
-        # 2. Directory Selection Row
-        folder_row = ttk.Frame(outer)
-        folder_row.pack(fill="x", pady=4)
-        ttk.Label(folder_row, text="Folder:", width=8).pack(side="left")
-        ttk.Entry(folder_row, textvariable=self.folder_var).pack(
-            side="left", fill="x", expand=True, padx=(0, 8)
-        )
-        ttk.Button(folder_row, text="Browse...", command=self._browse).pack(side="left")
+        # 2. Controls Card
+        card = ttk.LabelFrame(container, text="Target Folder & Grouping Rules", style="Card.TLabelframe", padding=12)
+        card.pack(fill="x", pady=(0, 10))
 
-        # 3. Settings Card
-        settings = ttk.LabelFrame(outer, text="Grouping & Filter Settings", padding=10)
-        settings.pack(fill="x", pady=8)
+        # Row 1: Folder
+        r1 = ttk.Frame(card, style="Surface.TFrame")
+        r1.pack(fill="x", pady=(0, 8))
+        ttk.Label(r1, text="Target Folder:", style="CardTitle.TLabel", width=14).pack(side="left")
+        ttk.Entry(r1, textvariable=self.folder_var, font=("Segoe UI", 9)).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(r1, text="Browse...", command=self._browse).pack(side="left")
 
-        ttk.Label(settings, text="Minimum files per creator:").grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Spinbox(settings, from_=1, to=999, textvariable=self.threshold_var, width=6).grid(
-            row=0, column=1, sticky="w", padx=(8, 24)
-        )
+        # Row 2: Parameters & Action Buttons
+        r2 = ttk.Frame(card, style="Surface.TFrame")
+        r2.pack(fill="x")
 
-        ttk.Label(settings, text="Extensions (optional):").grid(
-            row=0, column=2, sticky="w"
-        )
-        ttk.Entry(settings, textvariable=self.extensions_var, width=28).grid(
-            row=0, column=3, sticky="w", padx=8
-        )
-        ttk.Label(
-            settings,
-            text="Example: jpg, png, mp4  |  blank = all file types",
-            font=("Segoe UI", 8),
-            foreground="#666666"
-        ).grid(row=1, column=2, columnspan=2, sticky="w", padx=8, pady=(4, 0))
+        ttk.Label(r2, text="Min Files/Creator:").pack(side="left", padx=(0, 6))
+        ttk.Spinbox(r2, from_=1, to=999, textvariable=self.threshold_var, width=5).pack(side="left", padx=(0, 16))
 
-        # 4. Action Buttons
-        actions = ttk.Frame(outer)
-        actions.pack(fill="x", pady=6)
-        ttk.Button(actions, text="1. Analyze / Preview", command=self._analyze).pack(
-            side="left", padx=(0, 8)
-        )
-        self.move_button = ttk.Button(
-            actions, text="2. Move Files into Creator Folders",
-            command=self._move_files, state="disabled"
-        )
-        self.move_button.pack(side="left")
+        ttk.Label(r2, text="Extensions:").pack(side="left", padx=(0, 6))
+        ttk.Entry(r2, textvariable=self.extensions_var, width=18).pack(side="left", padx=(0, 6))
+        ttk.Label(r2, text="(blank = all)", style="Muted.TLabel").pack(side="left", padx=(0, 20))
 
-        # 5. Preview Table with Dual Scrollbars
-        preview_frame = ttk.Frame(outer)
-        preview_frame.pack(fill="both", expand=True, pady=6)
+        self.btn_analyze = ttk.Button(r2, text="1. Analyze / Preview", style="Primary.TButton", command=self._analyze)
+        self.btn_analyze.pack(side="left", padx=(0, 8))
+
+        self.btn_move = ttk.Button(r2, text="2. Move Files into Folders", command=self._move_files, state="disabled")
+        self.btn_move.pack(side="left")
+
+        # 3. Progress bar
+        self.progress_bar = ttk.Progressbar(container, mode="indeterminate")
+        self.progress_bar.pack(fill="x", pady=(0, 4))
+        self.lbl_status = ttk.Label(container, textvariable=self.status_var, style="PageSubtitle.TLabel")
+        self.lbl_status.pack(anchor="w", pady=(0, 8))
+
+        # 4. Preview Table
+        tbl_card = ttk.LabelFrame(container, text="Planned File Organization Preview", style="Card.TLabelframe", padding=10)
+        tbl_card.pack(fill="both", expand=True)
 
         columns = ("creator", "count", "filename", "destination")
-        self.table = ttk.Treeview(
-            preview_frame, columns=columns, show="headings", height=14
-        )
-        headings = {
-            "creator": "Creator Name",
-            "count": "Group Size",
-            "filename": "Source Filename",
-            "destination": "Destination Folder",
-        }
-        widths = {"creator": 180, "count": 90, "filename": 380, "destination": 420}
-        for col in columns:
-            self.table.heading(col, text=headings[col])
-            self.table.column(col, width=widths[col], minwidth=80, stretch=(col != "count"), anchor="w")
+        self.table = ttk.Treeview(tbl_card, columns=columns, show="headings", height=12)
+        self.table.heading("creator", text="Creator Name")
+        self.table.heading("count", text="Group Size")
+        self.table.heading("filename", text="Source Filename")
+        self.table.heading("destination", text="Destination Folder")
 
-        vsb = ttk.Scrollbar(preview_frame, orient="vertical", command=self.table.yview)
-        hsb = ttk.Scrollbar(preview_frame, orient="horizontal", command=self.table.xview)
+        self.table.column("creator", width=180, anchor="w")
+        self.table.column("count", width=90, anchor="center")
+        self.table.column("filename", width=380, anchor="w")
+        self.table.column("destination", width=380, anchor="w")
+
+        vsb = ttk.Scrollbar(tbl_card, orient="vertical", command=self.table.yview)
+        hsb = ttk.Scrollbar(tbl_card, orient="horizontal", command=self.table.xview)
         self.table.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
 
         self.table.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
-        preview_frame.rowconfigure(0, weight=1)
-        preview_frame.columnconfigure(0, weight=1)
-
-        # 6. Status Label
-        ttk.Label(outer, textvariable=self.status_var, font=("Segoe UI", 9)).pack(anchor="w", pady=(4, 0))
+        tbl_card.rowconfigure(0, weight=1)
+        tbl_card.columnconfigure(0, weight=1)
 
     def _browse(self):
-        selected = filedialog.askdirectory(title="Select folder containing files", initialdir=self.folder_var.get())
+        selected = filedialog.askdirectory(initialdir=self.folder_var.get())
         if selected:
             self.folder_var.set(selected)
-            self.current_plan = None
-            self.move_button.config(state="disabled")
-            self._clear_table()
-            self.status_var.set(f"Selected folder: {selected}. Click 'Analyze / Preview' to scan.")
-
-    def _clear_table(self):
-        for item in self.table.get_children():
-            self.table.delete(item)
 
     def _analyze(self):
         folder_text = self.folder_var.get().strip()
         if not folder_text or not Path(folder_text).is_dir():
-            messagebox.showerror("Folder Required", "Please select a valid existing directory.")
+            messagebox.showerror("Folder Required", "Please select a valid directory.")
             return
 
         try:
@@ -152,72 +126,111 @@ class OrganizerView(ttk.Frame):
             if threshold < 1:
                 raise ValueError
         except ValueError:
-            messagebox.showerror("Invalid Threshold", "Enter a positive whole number for threshold (e.g. 5).")
+            messagebox.showerror("Invalid Threshold", "Enter a positive number for threshold.")
             return
 
         raw_exts = self.extensions_var.get().strip()
+        self.btn_analyze.config(state="disabled")
+        self.btn_move.config(state="disabled")
+        self.progress_bar.start(10)
+        self.status_var.set("Analyzing files in background...")
 
-        try:
-            plan = self.service.create_plan(
+        def _task(cancel_event, queue):
+            return self.service.create_plan(
                 folder=folder_text,
                 threshold=threshold,
-                extensions_filter=raw_exts,
-            )
-        except Exception as exc:
-            messagebox.showerror("Scan Failed", str(exc))
-            return
-
-        self.current_plan = plan
-        self._clear_table()
-
-        for item in plan.items:
-            self.table.insert(
-                "", "end",
-                values=(item.creator_display, item.group_size, item.source_name, item.destination_folder)
+                extensions_filter=raw_exts
             )
 
-        self.status_var.set(
-            f"Scanned {plan.total_files_scanned} files | Found {plan.total_groups_found} creator groups | "
-            f"{plan.qualifying_groups_count} meet threshold ({threshold}+) | {plan.planned_count} files ready to move."
+        self.worker.start(
+            target=_task,
+            on_complete=self._on_plan_ready,
+            on_error=self._on_plan_error,
+            thread_name="OrganixOrganizerPlanWorker"
         )
 
-        self.move_button.config(state="normal" if not plan.is_empty else "disabled")
+    def _on_plan_ready(self, plan: OrganizationPlan):
+        self.progress_bar.stop()
+        self.btn_analyze.config(state="normal")
+        self.current_plan = plan
+
+        for item in self.table.get_children():
+            self.table.delete(item)
+
+        rows = [
+            (item.creator_display, item.group_size, item.source_name, item.destination_folder)
+            for item in plan.items
+        ]
+        chunked_tree_insert(self.table, rows, chunk_size=50)
+
+        self.status_var.set(
+            f"Scanned {plan.total_files_scanned} files | {plan.qualifying_groups_count} creator groups meet threshold | "
+            f"{plan.planned_count} files ready to organize."
+        )
+        self.btn_move.config(state="normal" if not plan.is_empty else "disabled")
 
         if plan.is_empty:
             messagebox.showinfo(
                 "Analysis Complete",
-                f"No creator has {threshold} or more matching files.\nNo files were changed."
+                f"No creator group met the threshold of {plan.threshold} files.\nNo files were moved."
             )
+
+    def _on_plan_error(self, err_msg: str):
+        self.progress_bar.stop()
+        self.btn_analyze.config(state="normal")
+        self.btn_move.config(state="disabled")
+        self.status_var.set(f"Analysis failed: {err_msg}")
+        messagebox.showerror("Analysis Error", err_msg)
 
     def _move_files(self):
         if not self.current_plan or self.current_plan.is_empty:
             return
 
         plan = self.current_plan
-        confirmation = messagebox.askyesno(
-            "Confirm File Move",
-            f"Move {plan.planned_count} file(s) into creator-named folders inside:\n\n"
-            f"{plan.target_folder}\n\n"
-            "Existing files will not be overwritten (unique numbering applied if needed).\n\n"
-            "Proceed with file movement?"
+        confirm = messagebox.askyesno(
+            "Confirm File Movement",
+            f"Move {plan.planned_count} file(s) into creator folders?\n\n"
+            "Safety: Existing files will NEVER be overwritten (numbered unique names applied automatically).\n"
+            "This operation can be undone via the History & Undo workspace.",
         )
-        if not confirmation:
+        if not confirm:
             return
 
-        summary = self.service.execute_plan(plan)
+        self.btn_analyze.config(state="disabled")
+        self.btn_move.config(state="disabled")
+        self.progress_bar.start(10)
+        self.status_var.set(f"Moving {plan.planned_count} files in background...")
 
+        def _exec_task(cancel_event, queue):
+            return self.service.execute_plan(plan)
+
+        self.worker.start(
+            target=_exec_task,
+            on_complete=self._on_move_complete,
+            on_error=self._on_move_error,
+            thread_name="OrganixOrganizerExecWorker"
+        )
+
+    def _on_move_complete(self, summary: ExecutionSummary):
+        self.progress_bar.stop()
+        self.btn_analyze.config(state="normal")
+        self.btn_move.config(state="disabled")
         self.current_plan = None
-        self.move_button.config(state="disabled")
-        self._clear_table()
 
-        result_text = f"Moved {summary.moved_count} file(s)."
+        for item in self.table.get_children():
+            self.table.delete(item)
+
+        msg = f"Successfully organized {summary.moved_count} file(s)."
         if summary.failed_count > 0:
-            result_text += f" {summary.failed_count} file(s) could not be moved."
-            messagebox.showwarning(
-                "Move Finished with Issues",
-                result_text + "\n\n" + "\n".join(summary.failed_items[:15])
-            )
+            msg += f" {summary.failed_count} file(s) failed."
+            messagebox.showwarning("Movement Finished with Warnings", msg + "\n\n" + "\n".join(summary.failed_items[:10]))
         else:
-            messagebox.showinfo("Move Complete", result_text)
+            messagebox.showinfo("Organization Complete", msg)
 
-        self.status_var.set(result_text + " Run Analyze again to check remaining files.")
+        self.status_var.set(msg + " Click '1. Analyze / Preview' to scan for new files.")
+
+    def _on_move_error(self, err_msg: str):
+        self.progress_bar.stop()
+        self.btn_analyze.config(state="normal")
+        self.status_var.set(f"Movement error: {err_msg}")
+        messagebox.showerror("Error", err_msg)
