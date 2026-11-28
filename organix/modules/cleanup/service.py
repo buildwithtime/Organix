@@ -6,17 +6,24 @@ Coordinates duplicate analysis, stale cleanup, and recoverable removal.
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from organix.core.file_ops import trash_file
 from organix.core.history import FileAction, OperationStatus, OperationType, TransactionBatch
 from organix.core.history_db import HistoryDatabase
 from organix.core.quarantine import QuarantineManager
-from organix.modules.cleanup.duplicates import DuplicateFinder, DuplicateGroup, SelectionStrategy
+from organix.modules.cleanup.duplicates import (
+    DuplicateFinder,
+    DuplicateGroup,
+    DuplicateScanResult,
+    SelectionStrategy,
+)
 from organix.modules.cleanup.stale import CleanupCategory, CleanupItem, StaleFileAnalyzer
+from organix.modules.documents.similarity import DocumentSimilarityFinder, SimilarDocumentPair
 
 
 @dataclass
@@ -39,8 +46,39 @@ class CleanupService:
         self.db = db or HistoryDatabase()
         self.quarantine_mgr = quarantine_mgr or QuarantineManager(db=self.db)
 
-    def find_duplicates(self, root_dir: Path | str, min_size: int = 1) -> list[DuplicateGroup]:
-        return DuplicateFinder.scan_for_duplicates(root_dir, min_size_bytes=min_size)
+    def find_duplicates(
+        self,
+        root_dir: Path | str,
+        min_size: int = 1,
+        progress_callback: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> DuplicateScanResult:
+        return DuplicateFinder.scan_for_duplicates(
+            root_dir,
+            min_size_bytes=min_size,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+
+    def find_similar_documents(
+        self,
+        root_dir: Path | str,
+        extensions: Optional[list[str]] = None,
+        min_similarity: float = 0.60,
+        progress_callback: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> list[SimilarDocumentPair]:
+        return DocumentSimilarityFinder.find_similar_documents(
+            root_dir=root_dir,
+            extensions=extensions,
+            min_similarity=min_similarity,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+
+    def clean_duplicates(self, files_to_recycle: list[Path]) -> CleanupExecutionResult:
+        """Convenience alias for trashing duplicate files."""
+        return self.execute_cleanup(files_to_recycle=files_to_recycle)
 
     def find_stale_items(
         self,

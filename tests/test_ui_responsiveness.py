@@ -132,13 +132,13 @@ class TestUIResponsiveness(unittest.TestCase):
         self.assertEqual(len(children), 120)
 
     def test_organix_app_shell_nine_workspaces(self):
-        """Verify OrganixApp instantiates all 9 workspaces with left sidebar navigation."""
+        """Verify OrganixApp instantiates all workspaces (including Document Compare) with left sidebar navigation."""
         app = OrganixApp(self.root)
-        self.assertEqual(len(app.workspaces), 9)
-        self.assertEqual(len(app.nav_buttons), 9)
+        self.assertEqual(len(app.workspaces), 10)
+        self.assertEqual(len(app.nav_buttons), 10)
 
-        # Switch across workspaces
-        for i in range(9):
+        # Switch across all workspaces
+        for i in range(len(app.workspaces)):
             app.switch_workspace(i)
             self.root.update()
             self.assertEqual(app.current_workspace_index, i)

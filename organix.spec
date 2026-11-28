@@ -5,23 +5,32 @@ from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 block_cipher = None
 
 # Collect all submodules from organix automatically + specific packages
-hidden_imports = collect_submodules('organix') + [
-    'send2trash',
-    'openpyxl',
-    'openpyxl.styles',
-    'openpyxl.utils',
-    'sqlite3',
-    'tkinter',
-    'tkinter.ttk',
-    'tkinter.filedialog',
-    'tkinter.messagebox',
-]
+hidden_imports = (
+    collect_submodules('organix')
+    + collect_submodules('pypdf')
+    + collect_submodules('docx')
+    + [
+        'send2trash',
+        'openpyxl',
+        'openpyxl.styles',
+        'openpyxl.utils',
+        'pypdf',
+        'docx',
+        'lxml',
+        'sqlite3',
+        'tkinter',
+        'tkinter.ttk',
+        'tkinter.filedialog',
+        'tkinter.messagebox',
+    ]
+)
 
 datas = []
-try:
-    datas += collect_data_files('openpyxl')
-except Exception:
-    pass
+for pkg in ('openpyxl', 'pypdf', 'docx'):
+    try:
+        datas += collect_data_files(pkg)
+    except Exception:
+        pass
 
 a = Analysis(
     ['organix/main.py'],

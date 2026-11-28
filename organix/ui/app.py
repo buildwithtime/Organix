@@ -22,6 +22,7 @@ from organix.ui.theme import (
 from organix.ui.views.cleanup_view import CleanupView
 from organix.ui.views.compare_view import CompareView
 from organix.ui.views.dashboard_view import DashboardView
+from organix.ui.views.doc_compare_view import DocCompareView
 from organix.ui.views.history_view import HistoryView
 from organix.ui.views.monitor_view import MonitorView
 from organix.ui.views.organizer_view import OrganizerView
@@ -117,6 +118,7 @@ class OrganixApp:
             ("🧹", "Cleanup & Duplicates", "3-stage hashing & junk removal"),
             ("🔍", "File Search", "Multi-attribute discovery engine"),
             ("⚖️", "Folder Compare", "Recursive diff & safe sync"),
+            ("📑", "Document Compare", "Side-by-side diff & text intelligence"),
             ("🕒", "Automation", "Background directory watcher"),
             ("📜", "History & Undo", "Transaction ledger & rollback"),
             ("⚙️", "Settings", "Preferences & safety guardrails"),
@@ -186,7 +188,7 @@ class OrganixApp:
         sidebar_footer.pack(fill="x", side="bottom")
         tk.Label(
             sidebar_footer,
-            text="Ctrl+1..9 switch tabs\nCtrl+Q exit application",
+            text="Ctrl+1..0 switch tabs\nCtrl+Q exit application",
             font=("Segoe UI", 7),
             fg="#64748B",
             bg=COLOR_SIDEBAR,
@@ -201,9 +203,10 @@ class OrganixApp:
         self.tab_dashboard = DashboardView(self.content_container)
         self.tab_organizer = OrganizerView(self.content_container)
         self.tab_renamer = RenamerView(self.content_container)
-        self.tab_cleanup = CleanupView(self.content_container)
+        self.tab_cleanup = CleanupView(self.content_container, open_doc_compare_cb=self.open_document_comparison)
         self.tab_search = SearchView(self.content_container)
         self.tab_compare = CompareView(self.content_container)
+        self.tab_doc_compare = DocCompareView(self.content_container)
         self.tab_monitor = MonitorView(self.content_container)
         self.tab_history = HistoryView(self.content_container)
         self.tab_settings = SettingsView(self.content_container, on_save_callback=self._on_settings_saved)
@@ -215,6 +218,7 @@ class OrganixApp:
             self.tab_cleanup,
             self.tab_search,
             self.tab_compare,
+            self.tab_doc_compare,
             self.tab_monitor,
             self.tab_history,
             self.tab_settings,
@@ -252,9 +256,15 @@ class OrganixApp:
         self.workspaces[index].pack(fill="both", expand=True)
         self.current_workspace_index = index
 
+    def open_document_comparison(self, path_a: Path | str, path_b: Path | str):
+        """Switch to Document Compare workspace and load document pair."""
+        self.switch_workspace(6)
+        self.tab_doc_compare.load_pair(path_a, path_b)
+
     def _bind_shortcuts(self):
-        for idx in range(9):
-            self.root.bind(f"<Control-Key-{idx+1}>", lambda e, i=idx: self.switch_workspace(i))
+        for idx in range(len(self.workspaces)):
+            key = (idx + 1) % 10  # 1..9, and 0 for the 10th tab
+            self.root.bind(f"<Control-Key-{key}>", lambda e, i=idx: self.switch_workspace(i))
         self.root.bind("<Control-q>", lambda e: self._on_close())
         self.root.bind("<Control-Q>", lambda e: self._on_close())
 

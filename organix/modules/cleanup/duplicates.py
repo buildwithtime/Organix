@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
@@ -22,12 +24,39 @@ class SelectionStrategy(str, Enum):
     KEEP_SHORTEST_PATH = "KEEP_SHORTEST_PATH"
 
 
+def is_symlink_or_junction(path: Path | str) -> bool:
+    """Return True if path is a symlink or Windows directory junction."""
+    try:
+        p = Path(path)
+        if p.is_symlink():
+            return True
+        if hasattr(p, "is_junction") and p.is_junction():
+            return True
+        st = os.lstat(str(p))
+        # FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+        if getattr(st, "st_file_attributes", 0) & 0x0400:
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 @dataclass
 class DuplicateGroup:
     group_id: str
     file_size: int
     full_hash: str
     files: list[Path] = field(default_factory=list)
+
+    @property
+    def original_file(self) -> Optional[Path]:
+        """Primary reference file in the duplicate group."""
+        return self.files[0] if self.files else None
+
+    @property
+    def duplicate_copies(self) -> list[Path]:
+        """All files in the group excluding the primary reference."""
+        return self.files[1:] if len(self.files) > 1 else []
 
     @property
     def duplicate_count(self) -> int:
@@ -44,6 +73,25 @@ class DuplicateGroup:
     @property
     def formatted_recoverable(self) -> str:
         return format_size(self.recoverable_bytes)
+
+
+@dataclass
+class DuplicateScanResult:
+    """Detailed result of duplicate scan with list compatibility."""
+    groups: list[DuplicateGroup] = field(default_factory=list)
+    errors: list[tuple[str, str]] = field(default_factory=list)
+    skipped_symlinks: int = 0
+    total_files_scanned: int = 0
+    cancelled: bool = False
+
+    def __iter__(self):
+        return iter(self.groups)
+
+    def __len__(self) -> int:
+        return len(self.groups)
+
+    def __getitem__(self, idx):
+        return self.groups[idx]
 
 
 def compute_chunk_hash(path: Path, chunk_size: int = 16384) -> str:
@@ -65,12 +113,18 @@ def compute_chunk_hash(path: Path, chunk_size: int = 16384) -> str:
         return ""
 
 
-def compute_full_sha256(path: Path) -> str:
-    """Compute full streaming SHA-256 hash."""
+def compute_full_sha256(
+    path: Path,
+    chunk_size: int = 65536,
+    cancel_event: Optional[threading.Event] = None,
+) -> str:
+    """Compute full streaming SHA-256 hash with optional cancellation."""
     h = hashlib.sha256()
     try:
         with open(path, "rb") as f:
-            while chunk := f.read(65536):
+            while chunk := f.read(chunk_size):
+                if cancel_event and cancel_event.is_set():
+                    return ""
                 h.update(chunk)
         return h.hexdigest()
     except OSError:
@@ -79,7 +133,8 @@ def compute_full_sha256(path: Path) -> str:
 
 class DuplicateFinder:
     """
-    Finds exact file duplicates across a directory tree.
+    Finds exact file duplicates across a directory tree with 3-stage filtering,
+    cancellation support, symlink protection, and inaccessible file tracking.
     """
 
     @classmethod
@@ -88,10 +143,13 @@ class DuplicateFinder:
         root_dir: str | Path,
         min_size_bytes: int = 1,
         progress_callback: Optional[Callable[[str], None]] = None,
-    ) -> list[DuplicateGroup]:
+        cancel_event: Optional[threading.Event] = None,
+    ) -> DuplicateScanResult:
         root = Path(root_dir).resolve()
         if not root.is_dir():
             raise ValueError(f"Invalid directory: {root}")
+
+        scan_result = DuplicateScanResult()
 
         if progress_callback:
             progress_callback("Stage 1/3: Grouping files by exact byte size...")
@@ -99,25 +157,51 @@ class DuplicateFinder:
         # Stage 1: Size clustering
         size_map: dict[int, list[Path]] = defaultdict(list)
         for dirpath, dirnames, filenames in os.walk(str(root)):
-            # Skip hidden and system dirs
-            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("$RECYCLE.BIN", "__pycache__")]
+            if cancel_event and cancel_event.is_set():
+                scan_result.cancelled = True
+                return scan_result
+
+            # Prune hidden, system dirs, and junction/symlink directories
+            pruned_dirs = []
+            for d in dirnames:
+                dp = Path(dirpath) / d
+                if d.startswith(".") or d in ("$RECYCLE.BIN", "__pycache__"):
+                    continue
+                if is_symlink_or_junction(dp):
+                    scan_result.skipped_symlinks += 1
+                    continue
+                pruned_dirs.append(d)
+            dirnames[:] = pruned_dirs
+
             for fname in filenames:
+                if cancel_event and cancel_event.is_set():
+                    scan_result.cancelled = True
+                    return scan_result
+
                 if fname.startswith("."):
                     continue
                 p = Path(dirpath) / fname
+
+                if is_symlink_or_junction(p):
+                    scan_result.skipped_symlinks += 1
+                    continue
+
+                scan_result.total_files_scanned += 1
                 try:
                     s = p.stat().st_size
                     if s >= min_size_bytes:
                         size_map[s].append(p)
-                except OSError:
-                    pass
+                except OSError as e:
+                    scan_result.errors.append((str(p), str(e)))
 
         # Discard unique sizes immediately (singletons cannot be duplicates)
         candidate_sizes = {s: paths for s, paths in size_map.items() if len(paths) > 1}
         total_candidates = sum(len(p) for p in candidate_sizes.values())
 
-        if total_candidates == 0:
-            return []
+        if total_candidates == 0 or (cancel_event and cancel_event.is_set()):
+            if cancel_event and cancel_event.is_set():
+                scan_result.cancelled = True
+            return scan_result
 
         if progress_callback:
             progress_callback(f"Stage 2/3: Filtering {total_candidates} candidate files via chunk hashes...")
@@ -125,30 +209,51 @@ class DuplicateFinder:
         # Stage 2: Chunk hash grouping
         chunk_map: dict[tuple[int, str], list[Path]] = defaultdict(list)
         for size, paths in candidate_sizes.items():
+            if cancel_event and cancel_event.is_set():
+                scan_result.cancelled = True
+                return scan_result
             for p in paths:
-                ch = compute_chunk_hash(p)
-                if ch:
-                    chunk_map[(size, ch)].append(p)
+                if cancel_event and cancel_event.is_set():
+                    scan_result.cancelled = True
+                    return scan_result
+                try:
+                    ch = compute_chunk_hash(p)
+                    if ch:
+                        chunk_map[(size, ch)].append(p)
+                    else:
+                        scan_result.errors.append((str(p), "Failed to read file chunks"))
+                except OSError as e:
+                    scan_result.errors.append((str(p), str(e)))
 
         candidate_chunks = {k: paths for k, paths in chunk_map.items() if len(paths) > 1}
 
         if progress_callback:
-            progress_callback(f"Stage 3/3: Full SHA-256 verification on final candidate sets...")
+            progress_callback("Stage 3/3: Full SHA-256 verification on final candidate sets...")
 
         # Stage 3: Full SHA-256 verification
         exact_groups: dict[tuple[int, str], list[Path]] = defaultdict(list)
         for (size, _), paths in candidate_chunks.items():
+            if cancel_event and cancel_event.is_set():
+                scan_result.cancelled = True
+                return scan_result
             for p in paths:
-                full_sha = compute_full_sha256(p)
-                if full_sha:
-                    exact_groups[(size, full_sha)].append(p)
+                if cancel_event and cancel_event.is_set():
+                    scan_result.cancelled = True
+                    return scan_result
+                try:
+                    full_sha = compute_full_sha256(p, cancel_event=cancel_event)
+                    if full_sha:
+                        exact_groups[(size, full_sha)].append(p)
+                    elif not (cancel_event and cancel_event.is_set()):
+                        scan_result.errors.append((str(p), "Failed to compute full SHA-256"))
+                except OSError as e:
+                    scan_result.errors.append((str(p), str(e)))
 
         results: list[DuplicateGroup] = []
-        import uuid
         for (size, full_sha), paths in exact_groups.items():
             if len(paths) > 1:
-                # Sort paths deterministically
-                sorted_paths = sorted(paths, key=lambda p: str(p).lower())
+                # Sort paths deterministically: shortest path first, then alphabetically
+                sorted_paths = sorted(paths, key=lambda p: (len(str(p)), str(p).lower()))
                 results.append(
                     DuplicateGroup(
                         group_id=f"dup-{uuid.uuid4().hex[:8]}",
@@ -160,7 +265,19 @@ class DuplicateFinder:
 
         # Sort groups by recoverable space descending
         results.sort(key=lambda g: g.recoverable_bytes, reverse=True)
-        return results
+        scan_result.groups = results
+        return scan_result
+
+    @classmethod
+    def auto_mark_duplicates(cls, groups: list[DuplicateGroup], strategy: SelectionStrategy) -> set[Path]:
+        """
+        Automatically select duplicate copies across groups according to strategy,
+        leaving exactly one original in each group unmarked.
+        """
+        marked: set[Path] = set()
+        for g in groups:
+            marked.update(cls.select_removable_files(g, strategy))
+        return marked
 
     @staticmethod
     def select_removable_files(group: DuplicateGroup, strategy: SelectionStrategy) -> list[Path]:

@@ -9,32 +9,42 @@ import os
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Optional
+from typing import Callable, Optional
 
 from organix.core.taxonomy import format_size
 from organix.modules.cleanup.duplicates import DuplicateGroup, SelectionStrategy
 from organix.modules.cleanup.service import CleanupService
 from organix.modules.cleanup.stale import CleanupCategory, CleanupItem
+from organix.modules.documents.similarity import SimilarDocumentPair, SimilarityTier
 from organix.ui.worker import AsyncWorker, chunked_tree_insert
 
 
 class CleanupView(ttk.Frame):
     """
     Intelligent Cleanup Assistant & Duplicate Finder Workspace.
-    Provides non-blocking exact duplicate scanning and non-destructive trash routing.
+    Provides non-blocking exact duplicate scanning, similar document analysis,
+    and non-destructive trash routing.
     """
 
-    def __init__(self, parent: ttk.Widget, service: Optional[CleanupService] = None):
+    def __init__(
+        self,
+        parent: ttk.Widget,
+        service: Optional[CleanupService] = None,
+        open_doc_compare_cb: Optional[Callable[[Path, Path], None]] = None,
+    ):
         super().__init__(parent)
         self.service = service or CleanupService()
+        self.open_doc_compare_cb = open_doc_compare_cb
         self.worker = AsyncWorker(self)
 
         self.folder_var = tk.StringVar(value=os.getcwd())
         self.status_var = tk.StringVar(value="Select folder and choose an analysis tool below.")
 
         # Duplicate variables
+        self.dup_mode_var = tk.StringVar(value="Exact Byte Duplicates")
         self.min_dup_size_var = tk.StringVar(value="1")
         self.duplicate_groups: list[DuplicateGroup] = []
+        self.similar_pairs: list[SimilarDocumentPair] = []
         self.selected_duplicate_paths: set[Path] = set()
 
         # Stale variables
@@ -96,18 +106,34 @@ class CleanupView(ttk.Frame):
         ctrls = ttk.Frame(self.tab_duplicates)
         ctrls.pack(fill="x", pady=(0, 8))
 
-        ttk.Label(ctrls, text="Min File Size (KB):").pack(side="left", padx=(0, 4))
-        ttk.Entry(ctrls, textvariable=self.min_dup_size_var, width=6).pack(side="left", padx=(0, 16))
+        ttk.Label(ctrls, text="Scan Mode:").pack(side="left", padx=(0, 4))
+        self.combo_mode = ttk.Combobox(
+            ctrls,
+            textvariable=self.dup_mode_var,
+            values=["Exact Byte Duplicates", "Similar Documents (.pdf, .docx, .txt)"],
+            state="readonly",
+            width=28,
+        )
+        self.combo_mode.pack(side="left", padx=(0, 10))
+        self.combo_mode.bind("<<ComboboxSelected>>", self._on_mode_changed)
+
+        self.lbl_min_size = ttk.Label(ctrls, text="Min Size (KB):")
+        self.lbl_min_size.pack(side="left", padx=(0, 4))
+        self.ent_min_size = ttk.Entry(ctrls, textvariable=self.min_dup_size_var, width=6)
+        self.ent_min_size.pack(side="left", padx=(0, 14))
 
         self.btn_find_dups = ttk.Button(ctrls, text="▶ Scan for Exact Duplicates", style="Primary.TButton", command=self._find_duplicates)
         self.btn_find_dups.pack(side="left", padx=(0, 12))
 
         # Selection strategies
-        btn_box = ttk.Frame(ctrls)
-        btn_box.pack(side="right")
-        ttk.Button(btn_box, text="Keep Newest", command=lambda: self._apply_dup_strategy(SelectionStrategy.KEEP_NEWEST)).pack(side="left", padx=3)
-        ttk.Button(btn_box, text="Keep Oldest", command=lambda: self._apply_dup_strategy(SelectionStrategy.KEEP_OLDEST)).pack(side="left", padx=3)
-        ttk.Button(btn_box, text="Clear", command=self._clear_dup_selection).pack(side="left", padx=3)
+        self.btn_box = ttk.Frame(ctrls)
+        self.btn_box.pack(side="right")
+        self.btn_keep_newest = ttk.Button(self.btn_box, text="Keep Newest", command=lambda: self._apply_dup_strategy(SelectionStrategy.KEEP_NEWEST))
+        self.btn_keep_newest.pack(side="left", padx=3)
+        self.btn_keep_oldest = ttk.Button(self.btn_box, text="Keep Oldest", command=lambda: self._apply_dup_strategy(SelectionStrategy.KEEP_OLDEST))
+        self.btn_keep_oldest.pack(side="left", padx=3)
+        self.btn_clear_dups = ttk.Button(self.btn_box, text="Clear", command=self._clear_dup_selection)
+        self.btn_clear_dups.pack(side="left", padx=3)
 
         # Duplicate table
         tbl_frame = ttk.Frame(self.tab_duplicates)
@@ -116,17 +142,17 @@ class CleanupView(ttk.Frame):
         cols = ("select", "set_id", "name", "size", "mtime", "path")
         self.tree_dups = ttk.Treeview(tbl_frame, columns=cols, show="headings", height=11)
         self.tree_dups.heading("select", text="Marked")
-        self.tree_dups.heading("set_id", text="Set #")
-        self.tree_dups.heading("name", text="File Name")
-        self.tree_dups.heading("size", text="Size")
-        self.tree_dups.heading("mtime", text="Last Modified")
+        self.tree_dups.heading("set_id", text="Set / Pair")
+        self.tree_dups.heading("name", text="File Name / Comparison")
+        self.tree_dups.heading("size", text="Size / Match %")
+        self.tree_dups.heading("mtime", text="Modified / Tier")
         self.tree_dups.heading("path", text="Full Path")
 
         self.tree_dups.column("select", width=65, anchor="center")
-        self.tree_dups.column("set_id", width=65, anchor="center")
-        self.tree_dups.column("name", width=240, anchor="w")
-        self.tree_dups.column("size", width=100, anchor="e")
-        self.tree_dups.column("mtime", width=140, anchor="w")
+        self.tree_dups.column("set_id", width=80, anchor="center")
+        self.tree_dups.column("name", width=260, anchor="w")
+        self.tree_dups.column("size", width=120, anchor="center")
+        self.tree_dups.column("mtime", width=150, anchor="w")
         self.tree_dups.column("path", width=380, anchor="w")
 
         vsb = ttk.Scrollbar(tbl_frame, orient="vertical", command=self.tree_dups.yview)
@@ -153,6 +179,12 @@ class CleanupView(ttk.Frame):
             command=self._execute_dup_cleanup, state="disabled"
         )
         self.btn_recycle_dups.pack(side="right")
+
+        self.btn_open_doc_compare = ttk.Button(
+            act_bar, text="🔍 Open in Document Compare",
+            command=self._open_in_doc_compare,
+        )
+        self.btn_open_doc_compare.pack(side="right", padx=(0, 8))
 
     def _build_stale_tab(self):
         opts_box = ttk.LabelFrame(self.tab_stale, text="Cleanup Candidate Categories", style="Card.TLabelframe", padding=10)
@@ -226,11 +258,47 @@ class CleanupView(ttk.Frame):
         if selected:
             self.folder_var.set(selected)
 
+    def _on_mode_changed(self, event=None):
+        mode = self.dup_mode_var.get()
+        if "Similar" in mode:
+            self.btn_find_dups.config(text="▶ Find Similar Documents")
+            self.lbl_min_size.pack_forget()
+            self.ent_min_size.pack_forget()
+            self.btn_keep_newest.config(state="disabled")
+            self.btn_keep_oldest.config(state="disabled")
+            self.btn_clear_dups.config(state="disabled")
+            self.btn_recycle_dups.config(state="disabled")
+        else:
+            self.btn_find_dups.config(text="▶ Scan for Exact Duplicates")
+            self.lbl_min_size.pack(side="left", padx=(0, 4), before=self.btn_find_dups)
+            self.ent_min_size.pack(side="left", padx=(0, 14), before=self.btn_find_dups)
+            self.btn_keep_newest.config(state="normal")
+            self.btn_keep_oldest.config(state="normal")
+            self.btn_clear_dups.config(state="normal")
+            self._update_dup_action_btn()
+
     # --- Background Duplicate Scanner ---
     def _find_duplicates(self):
         target = self.folder_var.get().strip()
         if not target or not Path(target).is_dir():
             messagebox.showerror("Invalid Directory", "Please select an existing directory.")
+            return
+
+        mode = self.dup_mode_var.get()
+        if "Similar" in mode:
+            self.btn_find_dups.config(state="disabled")
+            self.progress_bar.start(10)
+            self.status_var.set("Scanning for similar documents (PDF, DOCX, TXT) in background...")
+
+            def _sim_task(cancel_event, queue):
+                return self.service.find_similar_documents(target, cancel_event=cancel_event)
+
+            self.worker.start(
+                target=_sim_task,
+                on_complete=self._on_similar_docs_found,
+                on_error=self._on_duplicates_error,
+                thread_name="OrganixSimDocWorker",
+            )
             return
 
         try:
@@ -243,7 +311,7 @@ class CleanupView(ttk.Frame):
         self.status_var.set("Scanning for duplicates (3-stage size & hash verification in background)...")
 
         def _task(cancel_event, queue):
-            return self.service.find_duplicates(target, min_size_bytes=min_kb * 1024)
+            return self.service.find_duplicates(target, min_size_bytes=min_kb * 1024, cancel_event=cancel_event)
 
         self.worker.start(
             target=_task,
@@ -252,10 +320,34 @@ class CleanupView(ttk.Frame):
             thread_name="OrganixDuplicateWorker"
         )
 
+    def _on_similar_docs_found(self, pairs: list[SimilarDocumentPair]):
+        self.progress_bar.stop()
+        self.btn_find_dups.config(state="normal")
+        self.similar_pairs = pairs
+        self.duplicate_groups = []
+        self.selected_duplicate_paths.clear()
+        self.btn_recycle_dups.config(state="disabled")
+
+        for item in self.tree_dups.get_children():
+            self.tree_dups.delete(item)
+
+        self.lbl_dup_summary.config(
+            text=f"Found {len(pairs)} similar document pair(s) — select a pair and click 'Open in Document Compare'."
+        )
+        self.status_var.set("⚠️ Similar documents contain differences. Review in Document Compare before modifying.")
+
+        rows = []
+        for idx, p in enumerate(pairs, start=1):
+            name_str = f"{p.doc_a.name}  ↔  {p.doc_b.name}"
+            rows.append(("[ ]", f"Pair {idx}", name_str, p.percentage_display, f"{p.tier.value} (diff {p.char_count_diff}c)", f"{p.doc_a} | {p.doc_b}"))
+
+        chunked_tree_insert(self.tree_dups, rows, chunk_size=50)
+
     def _on_duplicates_found(self, groups: list[DuplicateGroup]):
         self.progress_bar.stop()
         self.btn_find_dups.config(state="normal")
         self.duplicate_groups = groups
+        self.similar_pairs = []
         self.selected_duplicate_paths.clear()
 
         for item in self.tree_dups.get_children():
@@ -289,6 +381,49 @@ class CleanupView(ttk.Frame):
         self.status_var.set(f"Duplicate scan failed: {err_msg}")
         messagebox.showerror("Scan Error", err_msg)
 
+    def _open_in_doc_compare(self):
+        item_id = self.tree_dups.focus()
+        if not item_id:
+            messagebox.showinfo("Select Item", "Please select a row in the table first.")
+            return
+        vals = self.tree_dups.item(item_id, "values")
+        if not vals:
+            return
+
+        path_field = str(vals[5])
+        path_a: Optional[Path] = None
+        path_b: Optional[Path] = None
+
+        if " | " in path_field:
+            parts = path_field.split(" | ")
+            path_a = Path(parts[0])
+            path_b = Path(parts[1])
+        else:
+            # Exact duplicate mode: find another file in the same set
+            clicked_path = Path(path_field)
+            for g in self.duplicate_groups:
+                if clicked_path in g.files:
+                    other_files = [f for f in g.files if f != clicked_path]
+                    if other_files:
+                        path_a = clicked_path
+                        path_b = other_files[0]
+                    break
+
+        if path_a and path_b:
+            if self.open_doc_compare_cb:
+                self.open_doc_compare_cb(path_a, path_b)
+            else:
+                top = self.winfo_toplevel()
+                if hasattr(top, "app") and hasattr(top.app, "open_document_comparison"):
+                    top.app.open_document_comparison(path_a, path_b)
+                else:
+                    messagebox.showinfo(
+                        "Document Compare",
+                        f"Document A: {path_a}\nDocument B: {path_b}\n\nPlease switch to the Document Compare workspace.",
+                    )
+        else:
+            messagebox.showwarning("Comparison", "Could not resolve two files to compare for this item.")
+
     def _toggle_dup_item(self, event):
         item_id = self.tree_dups.focus()
         if not item_id:
@@ -297,7 +432,13 @@ class CleanupView(ttk.Frame):
         if not vals:
             return
 
-        p = Path(vals[5])
+        path_field = str(vals[5])
+        if " | " in path_field:
+            # Similar document mode - double click directly opens in compare!
+            self._open_in_doc_compare()
+            return
+
+        p = Path(path_field)
         if p in self.selected_duplicate_paths:
             self.selected_duplicate_paths.remove(p)
             vals[0] = "[ ]"
@@ -309,6 +450,8 @@ class CleanupView(ttk.Frame):
         self._update_dup_action_btn()
 
     def _apply_dup_strategy(self, strategy: SelectionStrategy):
+        if "Similar" in self.dup_mode_var.get():
+            return
         from organix.modules.cleanup.duplicates import DuplicateFinder
         marked = DuplicateFinder.auto_mark_duplicates(self.duplicate_groups, strategy)
         self.selected_duplicate_paths = marked
@@ -330,6 +473,9 @@ class CleanupView(ttk.Frame):
         self._update_dup_action_btn()
 
     def _update_dup_action_btn(self):
+        if "Similar" in self.dup_mode_var.get():
+            self.btn_recycle_dups.config(state="disabled", text="🗑 Send Marked Duplicates to Recycle Bin")
+            return
         count = len(self.selected_duplicate_paths)
         if count > 0:
             self.btn_recycle_dups.config(state="normal", text=f"🗑 Send {count} Marked Files to Recycle Bin")
@@ -337,6 +483,14 @@ class CleanupView(ttk.Frame):
             self.btn_recycle_dups.config(state="disabled", text="🗑 Send Marked Duplicates to Recycle Bin")
 
     def _execute_dup_cleanup(self):
+        if "Similar" in self.dup_mode_var.get():
+            messagebox.showwarning(
+                "Safety Guardrail",
+                "Similar documents are not exact duplicates and cannot be mass-deleted.\n\n"
+                "Please inspect them in Document Compare and manage individual files deliberately."
+            )
+            return
+
         if not self.selected_duplicate_paths:
             return
 
@@ -361,7 +515,7 @@ class CleanupView(ttk.Frame):
             target=_trash_task,
             on_complete=self._on_dup_cleanup_complete,
             on_error=self._on_duplicates_error,
-            thread_name="OrganixDupCleanupWorker"
+            thread_name="OrganixDupCleanupWorker",
         )
 
     def _on_dup_cleanup_complete(self, res):
