@@ -16,7 +16,6 @@ def test_executable(exe_path: str):
 
     proc = subprocess.Popen([abs_path])
     print(f"Process spawned with PID {proc.pid}")
-    time.sleep(3)
 
     found_windows = []
     def enum_windows_proc(hwnd, lparam):
@@ -31,13 +30,18 @@ def test_executable(exe_path: str):
         return True
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-    user32.EnumWindows(WNDENUMPROC(enum_windows_proc), 0)
 
     target_hwnd = None
-    for hwnd, title, visible in found_windows:
-        if "Organix" in title:
-            target_hwnd = hwnd
-            print(f"VERIFIED: Found main application window: HWND={hwnd}, Title='{title}', Visible={visible}")
+    for attempt in range(12):
+        time.sleep(1)
+        found_windows = []
+        user32.EnumWindows(WNDENUMPROC(enum_windows_proc), 0)
+        for hwnd, title, visible in found_windows:
+            if "Organix" in title:
+                target_hwnd = hwnd
+                print(f"VERIFIED: Found main application window: HWND={hwnd}, Title='{title}', Visible={visible}")
+                break
+        if target_hwnd:
             break
 
     if not target_hwnd:
