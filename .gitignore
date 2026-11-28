@@ -85,3 +85,9 @@ history.json
 # Release archives
 *.zip
 previous_release_archive/
+
+# Test input documents
+Organix_v0.2.0_PDF_Test_Fixtures/
+basic-text.pdf
+sample-pdf-a4-size-65kb.pdf
+tests/validate_pdf_suite.py
