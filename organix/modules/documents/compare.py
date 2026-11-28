@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 from organix.modules.documents.extractor import DocumentContent, DocumentExtractor
+from organix.modules.documents.similarity import calculate_similarity, normalize_text_for_comparison
 
 
 class DiffType(str, Enum):
@@ -89,8 +90,11 @@ class DocumentComparer:
         lines_a = content_a.text.splitlines()
         lines_b = content_b.text.splitlines()
 
+        norm_a = normalize_text_for_comparison(content_a.text)
+        norm_b = normalize_text_for_comparison(content_b.text)
+        similarity = calculate_similarity(norm_a, norm_b)
+
         matcher = difflib.SequenceMatcher(None, lines_a, lines_b, autojunk=False)
-        similarity = matcher.ratio()
 
         aligned_lines: list[DiffLine] = []
         identical_count = 0
